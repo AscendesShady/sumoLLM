@@ -1,0 +1,419 @@
+"""Checks for sumoLLM on a generated one-junction scenario (the one in demo/, made afresh in a temporary folder).
+
+    python -m pytest test_sumollm.py -q          (from this folder, with the venv; pip install pytest)
+"""
+
+import json
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+import sumo_home  # noqa: F401  (before sumolib)
+import sumolib
+
+import campaign
+import decide
+import run
+import workbook
+from xlsx import read_xlsx
+
+TEMPORARY = tempfile.TemporaryDirectory(prefix="sumollm_")
+DEMO = Path(TEMPORARY.name) / "demo"
+SEED = 7
+
+NODES = """<nodes>
+  <node id="C" x="0" y="0" type="traffic_light"/>
+  <node id="W" x="-350" y="0"/><node id="E" x="350" y="0"/><node id="N" x="0" y="300"/><node id="S" x="0" y="-300"/>
+</nodes>"""
+EDGES = """<edges>
+  <edge id="W2C" from="W" to="C" numLanes="3" speed="13.89"/><edge id="C2E" from="C" to="E" numLanes="3" speed="13.89"/>
+  <edge id="E2C" from="E" to="C" numLanes="3" speed="13.89"/><edge id="C2W" from="C" to="W" numLanes="3" speed="13.89"/>
+  <edge id="N2C" from="N" to="C" numLanes="2" speed="13.89"/><edge id="C2N" from="C" to="N" numLanes="2" speed="13.89"/>
+  <edge id="S2C" from="S" to="C" numLanes="2" speed="13.89"/><edge id="C2S" from="C" to="S" numLanes="2" speed="13.89"/>
+</edges>"""
+FLOWS = [("W2C", "C2E", 900), ("W2C", "C2S", 150), ("W2C", "C2N", 100), ("E2C", "C2W", 900), ("E2C", "C2N", 150),
+         ("E2C", "C2S", 100), ("N2C", "C2S", 450), ("S2C", "C2N", 450), ("N2C", "C2E", 60), ("S2C", "C2W", 60)]
+ROUTES = "\n".join(
+    ['<routes>',
+     '  <vType id="car" vClass="passenger"/>',
+     '  <vType id="bus" vClass="bus" length="12"><param key="occupancy" value="45"/></vType>']
+    + [f'  <flow id="f{i}" type="car" begin="0" end="900" from="{a}" to="{b}" vehsPerHour="{v}" '
+       f'departLane="best" departSpeed="max"/>' for i, (a, b, v) in enumerate(FLOWS)]
+    + ['  <flow id="busEW" type="bus" line="L1" begin="5" end="900" period="75" from="W2C" to="C2E" '
+       'departLane="best" departSpeed="max"/>',
+       '  <flow id="busWE" type="bus" line="L2" begin="40" end="900" period="75" from="E2C" to="C2W" '
+       'departLane="best" departSpeed="max"/>',
+       '</routes>'])
+CFG = """<configuration>
+  <input><net-file value="demo.net.xml"/><route-files value="demo.rou.xml"/>
+    <additional-files value="tls_states.add.xml"/></input>
+  <time><begin value="0"/><end value="1200"/></time>
+  <report><no-step-log value="true"/></report>
+</configuration>"""
+TLS_STATES = '<additional><timedEvent type="SaveTLSStates" source="C" dest="tls_states.xml"/></additional>'
+
+
+def write_scenario(folder, nodes, edges):
+    folder.mkdir(exist_ok=True)
+    for name, text in (("demo.nod.xml", nodes), ("demo.edg.xml", edges), ("demo.rou.xml", ROUTES),
+                       ("demo.sumocfg", CFG), ("tls_states.add.xml", TLS_STATES)):
+        (folder / name).write_text(text, encoding="utf-8")
+    subprocess.run([sumolib.checkBinary("netconvert"), "-n", "demo.nod.xml", "-e", "demo.edg.xml",
+                    "-o", "demo.net.xml", "--no-turnarounds", "-W"], cwd=folder, check=True)
+    return folder / "demo.sumocfg"
+
+
+@pytest.fixture(scope="session")
+def cfg():
+    return write_scenario(DEMO, NODES, EDGES)
+
+
+def split_scenario(folder, stub_node=""):
+    """The demo with its western approach split as real networks split theirs: 200 m, 138 m and a 12 m stub."""
+    nodes = NODES.replace("</nodes>", f'<node id="W1" x="-150" y="0"/><node id="W2" x="-12" y="0" {stub_node}/></nodes>')
+    west = '<edge id="W2C" from="W" to="C" numLanes="3" speed="13.89"/>'
+    assert west in EDGES
+    split = "".join(west.replace("W2C", name).replace('from="W" to="C"', f'from="{a}" to="{b}"')
+                    for name, a, b in (("W2C", "W", "W1"), ("mid", "W1", "W2"), ("stub", "W2", "C")))
+    return write_scenario(folder, nodes, EDGES.replace(west, split))
+
+
+@pytest.fixture
+def split_cfg(tmp_path):
+    return split_scenario(tmp_path / "split")
+
+
+def trips(path):
+    """The tripinfo elements, without the header comment (it carries the date and options)."""
+    return re.findall(r"<tripinfo .*?/>|<tripinfo .*?</tripinfo>", path.read_text(), flags=re.S)
+
+
+def run_arm(cfg, tmp_path, name, option, decider, model=None):
+    argv = ["--cfg", str(cfg), "--option", option, "--decider", decider, "--headless", "--fast", "--seed", str(SEED),
+            "--out", str(tmp_path / name)]
+    out = run.main(argv + (["--model", model] if model else []))
+    lines = [json.loads(line) for line in (out / "decisions.jsonl").read_text(encoding="utf-8").splitlines()]
+    return out, lines
+
+
+@pytest.fixture(scope="session")
+def plain(cfg, tmp_path_factory):
+    """Plain SUMO, no TraCI: the reference every never-arm must reproduce exactly."""
+    out = tmp_path_factory.mktemp("plain") / "tripinfo.xml"
+    subprocess.run([sumolib.checkBinary("sumo"), "-c", str(cfg), "--seed", str(SEED), "--tripinfo-output", str(out),
+                    "--tripinfo-output.write-unfinished", "true"], check=True)
+    return trips(out)
+
+
+@pytest.mark.parametrize("option", run.OPTIONS)
+def test_never_reproduces_plain_sumo_exactly(cfg, tmp_path, plain, option):
+    out, lines = run_arm(cfg, tmp_path, "never", option, "never")
+    assert trips(out / "tripinfo.xml") == plain
+    requests = [l for l in lines if l["type"] == "request"]
+    assert requests and not any(r["actions"] for r in requests)
+    assert all(r["sentences"].get("bus") and r["sentences"].get("more_people_on") for r in requests)
+    book = read_xlsx(out / f"{out.name}.xlsx")  # every run saves its workbook
+    assert list(book) == ["Summary", "Decisions", "Actions", "Trips", "Settings"]
+    assert len(book["Decisions"]) == len(requests) + 1 and len(book["Trips"]) == len(plain) + 1
+
+
+@pytest.mark.parametrize("system, option", [("system1", "tsp"), ("system2", "dbl-clear")])
+def test_a_model_that_always_fails_is_the_baseline(cfg, tmp_path, plain, system, option):
+    out, lines = run_arm(cfg, tmp_path, "broken", option, system, model="no-such-model-sumollm")
+    assert trips(out / "tripinfo.xml") == plain
+    requests = [l for l in lines if l["type"] == "request" and l["status"]]
+    assert requests and all(r["status"] == "HELD_FALSE" and r["answer"] is False for r in requests)
+
+
+def program_phases(cfg):
+    net = sumolib.net.readNet(str(DEMO / "demo.net.xml"), withPrograms=True)
+    program = next(iter(net.getTLSSecure("C").getPrograms().values()))
+    return program.getPhases()
+
+
+def test_always_tsp_stays_inside_the_program(cfg, tmp_path):
+    out, lines = run_arm(cfg, tmp_path, "always_tsp", "tsp", "always")
+    actions = [a for l in lines if l["type"] == "request" for a in l["actions"]]
+    assert any(a["action"] in ("EXTEND", "EARLY") for a in actions), "always-yes never adjusted a green"
+    for a in actions:
+        assert a["seconds"] <= a["cap"] + 1e-6
+        if a["action"] == "EARLY":
+            assert a["spent"] + a["remaining_before"] - a["seconds"] >= a["min_green"] - 1e-6
+    # the phases follow the program's order, and amber / all-red keep their programmed lengths
+    phases = program_phases(cfg)
+    starts = []  # (phase, the time it began); SaveTLSStates writes every step
+    for e in sumolib.xml.parse(str(DEMO / "tls_states.xml"), "tlsState"):
+        if not starts or starts[-1][0] != int(e.phase):
+            starts.append((int(e.phase), float(e.time)))
+    assert len(starts) > 10
+    for (p0, t0), (p1, t1) in zip(starts[1:], starts[2:]):  # the first phase may have begun before t=0
+        assert p1 == (p0 + 1) % len(phases), f"phase {p0} -> {p1} at {t1}"
+        if not run.is_green(phases[p0].state):
+            assert abs((t1 - t0) - phases[p0].duration) < 1e-6, f"clearance phase {p0} lasted {t1 - t0}"
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["teleports"] == 0
+
+
+def test_always_dbl_reserves_and_restores(cfg, tmp_path):
+    out, lines = run_arm(cfg, tmp_path, "always_dbl", "dbl", "always")
+    actions = [a for l in lines if l["type"] == "request" for a in l["actions"]]
+    reserved = [a for a in actions if a["action"] == "RESERVE"]
+    assert reserved, "always-yes never reserved a lane"
+    assert len([a for a in actions if a["action"] == "RELEASE"]) >= 1
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["teleports"] == 0
+
+
+def test_always_dbl_clear_clears_safely(cfg, tmp_path):
+    out, lines = run_arm(cfg, tmp_path, "always_clear", "dbl-clear", "always")
+    actions = [a["action"] for l in lines if l["type"] == "request" for a in l["actions"]]
+    assert "LANE_GREEN" in actions, "always-yes never cleared a lane"
+    assert any(l["type"] == "resume" for l in lines), "the program never resumed"
+    states = [e.state for e in sumolib.xml.parse(str(DEMO / "tls_states.xml"), "tlsState")]
+    for before, after in zip(states, states[1:]):
+        for a, b in zip(before, after):
+            assert not (a in "Gg" and b in "rs"), f"a link went green to red with no amber: {before} -> {after}"
+    assert json.loads((out / "summary.json").read_text())["teleports"] == 0
+
+
+@pytest.mark.parametrize("option", ["dbl", "dbl-clear"])
+def test_dbl_spans_a_split_approach(split_cfg, tmp_path, option):
+    out, lines = run_arm(split_cfg, tmp_path, "split_" + option, option, "always")
+    west = [l for l in lines if l["type"] == "request" and l["place"] == "stub"]
+    assert west and all(r["telemetry"]["approach_edges"] == ["W2C", "mid", "stub"] for r in west)
+    assert not any(r["end"]["how"] == "LATE" for r in west)
+    assert json.loads((out / "summary.json").read_text())["teleports"] == 0
+    if option == "dbl-clear":
+        assert any(a["action"] == "LANE_GREEN" for r in west for a in r["actions"])
+        return
+    reserved = [[a["lane"] for a in r["actions"] if a["action"] == "RESERVE"] for r in west]
+    assert ["W2C_0", "mid_0", "stub_0"] in reserved, "no reservation ever ran the whole approach"
+    for request in west:  # every lane it closed, it opened again
+        lanes = {kind: sorted(a["lane"] for a in request["actions"] if a["action"] == kind)
+                 for kind in ("RESERVE", "RELEASE")}
+        assert lanes["RESERVE"] == lanes["RELEASE"]
+
+
+def west_queues(lines):
+    """The queue TSP's telemetry gives the approach that ends in the stub, one entry a request."""
+    return [l["telemetry"]["approaches"]["stub"] for l in lines
+            if l["type"] == "request" and "stub" in l["telemetry"].get("approaches", {})]
+
+
+def test_queues_are_measured_along_a_split_road(split_cfg, tmp_path):
+    _, lines = run_arm(split_cfg, tmp_path, "split_tsp", "tsp", "never")
+    queues = west_queues(lines)
+    assert max(q["queued_vehicles"] for q in queues) > 6, "only the 12 m stub's own cars were counted"
+    for q in queues:  # a queue is the room its vehicles take (cars 7.5 m, buses 14.5 m with their gaps) of 350 m
+        assert q["queue_share"] <= q["queued_vehicles"] * 14.5 / 300, "a few cars read as a long queue"
+    assert any(q["bus_approach"] for q in queues) and not any(q["cross"] for q in queues if q["bus_approach"])
+
+
+def test_a_stub_between_two_signals_is_not_an_approach(tmp_path):
+    cfg = split_scenario(tmp_path / "split", 'type="traffic_light"')
+    out, lines = run_arm(cfg, tmp_path, "stub_dbl", "dbl", "always")
+    places = {l["place"] for l in lines if l["type"] == "request"}
+    assert "mid" in places and "stub" not in places
+    assert json.loads((out / "summary.json").read_text())["decisions"]["skipped_short_approach"] > 0
+    _, lines = run_arm(cfg, tmp_path, "stub_tsp", "tsp", "never")
+    queues = west_queues(lines)
+    assert any(q["queued_vehicles"] for q in queues), "nothing ever stood on the stub"
+    assert all(q["queue_share"] < 0.75 for q in queues), "a car on the stub read as a queue reaching back"
+
+
+def test_a_turner_loaded_while_its_lane_is_reserved_does_not_end_the_run(tmp_path):
+    """Right turners have only the kerb lane; SUMO quit when it loaded one while a reservation had it closed."""
+    cfg = write_scenario(tmp_path / "turners", NODES, EDGES)
+    turners = "".join(f'<vehicle id="turner{i}" type="car" depart="{i * 5}"><route edges="W2C C2S"/></vehicle>'
+                      for i in range(180))
+    (cfg.parent / "turners.rou.xml").write_text(f"<routes>{turners}</routes>", encoding="utf-8")
+    cfg.write_text(CFG.replace('"demo.rou.xml"', '"demo.rou.xml,turners.rou.xml"').replace(
+        "<report>", '<processing><route-steps value="5"/></processing><report>'), encoding="utf-8")
+    out, lines = run_arm(cfg, tmp_path, "turners_dbl", "dbl", "always")
+    assert any(a["action"] == "RESERVE" for l in lines if l["type"] == "request" for a in l["actions"])
+    assert json.loads((out / "summary.json").read_text())["ended_early_at_s"] is None
+    assert sum('id="turner' in trip for trip in trips(out / "tripinfo.xml")) == 180
+
+
+YES = {"exit_lane": "The bus's exit lane is clear: the road it leaves by has room for it.",
+       "more_people_on": "More people are on the bus than waiting on the cross streets.",
+       "others": "Traffic is queued in the other lanes ahead of the bus: a long queue, with nobody standing in them.",
+       "route_clear": "The road ahead on the bus's route is clear.",
+       "route_free": "The bus's route ahead is free of lane clearances."}
+LANE = {"tsp": "", "dbl": "The kerb lane ahead of the bus is free of standing traffic: it is empty.",
+        "dbl-clear": "Traffic is moving in the bus's lane ahead of it (2 vehicles)."}
+NO = {"exit_lane": "The bus's exit lane is full: the road it leaves by has no room for it.",
+      "more_people_on": "No more people are on the bus than waiting on the cross streets.",
+      "others": "No traffic is queued in the other lanes ahead of the bus.",
+      "route_clear": "The road ahead on the bus's route is not clear: at C a queue reaches back.",
+      "route_free": "The bus's route ahead is not free of lane clearances: C is clearing a lane for a bus."}
+
+
+@pytest.mark.parametrize("option", run.OPTIONS)
+def test_rule_needs_every_fact(option):
+    rule = decide.Decider("rule")
+    facts = {**YES, "lane": LANE[option]}
+    assert set(decide.RULES[option]) == set(decide.OPTIONS[option]["questions"])
+    assert rule.decide(option, facts)["answer"] is True
+    no_lane = {"dbl": "The kerb lane ahead of the bus is not free of standing traffic: 1 vehicles stand in it.",
+               "dbl-clear": "The bus's lane ahead of it is empty."}
+    for key, _ in decide.RULES[option].values():
+        assert rule.decide(option, {**facts, key: no_lane[option] if key == "lane" else NO[key]})["answer"] is False
+
+
+def test_export_copies_the_workbook_or_does_nothing(tmp_path, monkeypatch):
+    filedialog = pytest.importorskip("tkinter.filedialog")
+    saved = tmp_path / "run.xlsx"
+    saved.write_bytes(b"book")
+    for chosen, copied in ((str(tmp_path / "mine.xlsx"), True), ("", False), (str(saved), True)):
+        monkeypatch.setattr(filedialog, "asksaveasfilename", lambda **_: chosen)
+        assert bool(workbook.offer_export(saved)) is copied
+    assert (tmp_path / "mine.xlsx").read_bytes() == b"book" == saved.read_bytes()
+
+
+def test_campaign_pairs_its_seeds_and_goes_on(cfg, tmp_path):
+    assert campaign.seeds_of("42-44,50, 7") == [42, 43, 44, 50, 7]
+    argv = ["--cfg", str(cfg), "--options", "dbl-clear", "--jobs", "4", "--out", str(tmp_path / "camp"), "--seeds"]
+    out = campaign.main(argv + ["1-2"])
+    first = (out / "never_1" / "summary.json").stat().st_mtime_ns
+    campaign.main(argv + ["1-3"])
+    assert (out / "never_1" / "summary.json").stat().st_mtime_ns == first, "a finished run was run again"
+    book = read_xlsx(out / "camp.xlsx")
+    assert len(book["Runs"]) == 1 + 3 * 3
+    title, *rows = book["Comparisons"]
+    by_run = {(r[0], r[1]): r[3] for r in book["Runs"][1:]}
+    row = next(r for r in rows if r[1] == "dbl-clear always")
+    assert row[title.index("Seeds")] == 3
+    gaps = [by_run["dbl-clear always", s] - by_run["never", s] for s in (1, 2, 3)]
+    assert abs(row[title.index("Mean difference (s/person)")] - sum(gaps) / 3) < 1e-9
+
+
+QUESTIONS = {"a": "?", "b": "?"}
+
+
+@pytest.mark.parametrize("answers, answer", [
+    ({"a": {"noul": 0.9}, "b": {"noul": 0.5}}, True),
+    ({"a": {"noul": 0.9}, "b": {"noul": 0.49}}, False),
+    ({"a": {"noul": 0.9}}, None),
+    ({"a": {"noul": 0.9}, "b": {"noul": 1.2}}, None),
+    ({"a": {"noul": True}, "b": {"noul": 0.9}}, None),
+    (None, None),
+])
+def test_guard_system1(answers, answer):
+    assert decide.guard_system1(QUESTIONS, answers)[0] is answer
+
+
+@pytest.mark.parametrize("calls, reply, answer", [
+    ([{"name": "decide_tsp", "arguments": {"activate": True, "reason": "full bus"}}], "", True),
+    ([{"name": "decide_tsp", "arguments": {"activate": "false"}}], "", False),
+    ([{"name": "decide_tsp", "arguments": {"activate": 1}}], "", None),
+    ([{"name": "other", "arguments": {"activate": True}}], "", None),
+    ([], " TRUE. ", True),
+    ([], "I think true", None),
+    ([], "", None),
+])
+def test_guard_system2(calls, reply, answer):
+    assert decide.guard_system2("decide_tsp", calls, reply)[0] is answer
+
+
+@pytest.fixture
+def panel(cfg, tmp_path, monkeypatch):
+    """The panel with the demo open, without sumo-gui; panel.until(condition) keeps it alive meanwhile."""
+    tk = pytest.importorskip("tkinter")
+    import gui
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display")
+    monkeypatch.setattr(run, "HERE", tmp_path)  # its runs/ folder
+    monkeypatch.setattr(decide, "available_models", lambda system: [])
+    monkeypatch.setattr(gui.Window, "search_ggufs", lambda self: None)
+    window = gui.Window(root, str(cfg))
+    window.gui = False
+
+    def until(ready, seconds=40):
+        deadline = gui.time.time() + seconds
+        while not ready():
+            assert gui.time.time() < deadline, window.message["text"]
+            root.update()
+            gui.time.sleep(0.005)
+    window.until = until
+    until(lambda: window.nodes)
+    window.fast.set(True)
+    window.end.set("500")
+    yield window
+    root.destroy()
+
+
+def test_panel_by_hand_then_handed_over(panel):
+    assert panel.nodes == ["C"] and not panel.for_ai.winfo_manager() and not panel.stop_button.winfo_manager()
+    panel.pick_option("dbl-clear")
+    panel.switch_node("C")
+    panel.go()
+    panel.job.show_node("C")  # a click while SUMO is still loading
+    panel.until(lambda: panel.last and panel.last.t > 100)
+    panel.pick_who("rule")
+    panel.until(lambda: panel.last.t > 250)
+    panel.pick_who("never")
+    panel.until(lambda: panel.saved)
+    folder = panel.saved.parent
+    lines = [json.loads(line) for line in (folder / "decisions.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["switches_at_start"] == {"everywhere": False, "nodes": {"C": True}}
+    by = [r["decider"] for r in lines if r["type"] == "request" and r["status"]]
+    assert list(dict.fromkeys(by)) == ["manual", "rule", "never"], "a hand-over did not happen"
+    assert all(r["answer"] is (r["decider"] == "manual") for r in lines if r["type"] == "request"
+               and r["decider"] in ("manual", "never"))
+    summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+    assert [c["decider"] for c in summary["decider_changed_during_run"]] == ["rule", "never"]
+    assert "not one decider's results" in panel.message["text"]
+    assert any("decider changed" in str(row[1]) for row in read_xlsx(panel.saved)["Summary"])
+
+
+def test_panel_never_passes_a_dead_model_off_as_a_baseline(panel, tmp_path, monkeypatch):
+    monkeypatch.setattr(decide, "LLAMACPP_URL", "http://127.0.0.1:9/v1")  # nothing listens there
+    panel.model.set("System 2: llamacpp")
+    panel.pick_who("ai")
+    panel.go()
+    panel.until(lambda: panel.job is None)
+    assert "doesn't answer" in panel.message["text"] and not list((tmp_path / "runs").iterdir())
+    panel.pick_who("always")
+    panel.go()
+    panel.until(lambda: panel.last)
+    panel.go()  # pause, so that the run outlasts the failing hand-over
+    panel.pick_who("ai")
+    assert panel.who.get() == "always", "the panel showed the AI before it decided"
+    panel.until(lambda: panel.pending is None)
+    assert "doesn't answer" in panel.message["text"] and panel.who.get() == "always"
+    panel.stop()
+    panel.until(lambda: panel.saved)
+    assert "Cut short" in panel.message["text"]
+
+
+def test_panel_takes_a_gguf_file(panel, tmp_path, monkeypatch):
+    import gui
+    entry, path = "System 2: some.gguf", str(tmp_path / "some.gguf")
+    panel.until(lambda: panel.models["values"])
+    assert panel.models["values"][-1] == gui.CHOOSE_GGUF
+    for answer, chosen in (("", ""), (path, entry), ("", entry)):  # cancelled, chosen, cancelled later
+        monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **_: answer)
+        panel.model.set(gui.CHOOSE_GGUF)
+        panel.pick_model()
+        assert panel.model.get() == chosen
+    decider = panel.decider("ai")
+    assert (decider.provider, decider.model, panel.who.get()) == ("gguf", path, "ai")
+    panel.go()  # the file doesn't exist: llama.cpp is missing or refuses it, and either is told
+    panel.until(lambda: panel.job is None)
+    assert "some.gguf doesn't answer" in panel.message["text"]
+
+
+def test_search_finds_only_chat_models(tmp_path, monkeypatch):
+    monkeypatch.setattr(decide, "SMALLEST_MODEL", 30)
+    chat, other = b"GGUF" + b"-" * 40 + b"tokenizer.chat_template", b"GGUF" + b"-" * 80
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "node_modules").mkdir()
+    for name, content in (("a/b/chat.GGUF", chat), ("a/image.gguf", other), ("tiny.gguf", b"GGUF"), ("a/chat.txt", chat),
+                          ("a/not.gguf", chat[4:]), ("node_modules/chat.gguf", chat)):
+        (tmp_path / name).write_bytes(content)
+    assert list(decide.find_ggufs([tmp_path])) == [str(tmp_path / "a" / "b" / "chat.GGUF")]

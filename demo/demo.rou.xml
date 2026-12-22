@@ -1,0 +1,16 @@
+<routes>
+  <vType id="car" vClass="passenger"/>
+  <vType id="bus" vClass="bus" length="12"><param key="occupancy" value="45"/></vType>
+  <flow id="f0" type="car" begin="0" end="900" from="W2C" to="C2E" vehsPerHour="900" departLane="best" departSpeed="max"/>
+  <flow id="f1" type="car" begin="0" end="900" from="W2C" to="C2S" vehsPerHour="150" departLane="best" departSpeed="max"/>
+  <flow id="f2" type="car" begin="0" end="900" from="W2C" to="C2N" vehsPerHour="100" departLane="best" departSpeed="max"/>
+  <flow id="f3" type="car" begin="0" end="900" from="E2C" to="C2W" vehsPerHour="900" departLane="best" departSpeed="max"/>
+  <flow id="f4" type="car" begin="0" end="900" from="E2C" to="C2N" vehsPerHour="150" departLane="best" departSpeed="max"/>
+  <flow id="f5" type="car" begin="0" end="900" from="E2C" to="C2S" vehsPerHour="100" departLane="best" departSpeed="max"/>
+  <flow id="f6" type="car" begin="0" end="900" from="N2C" to="C2S" vehsPerHour="450" departLane="best" departSpeed="max"/>
+  <flow id="f7" type="car" begin="0" end="900" from="S2C" to="C2N" vehsPerHour="450" departLane="best" departSpeed="max"/>
+  <flow id="f8" type="car" begin="0" end="900" from="N2C" to="C2E" vehsPerHour="60" departLane="best" departSpeed="max"/>
+  <flow id="f9" type="car" begin="0" end="900" from="S2C" to="C2W" vehsPerHour="60" departLane="best" departSpeed="max"/>
+  <flow id="busEW" type="bus" line="L1" begin="5" end="900" period="75" from="W2C" to="C2E" departLane="best" departSpeed="max"/>
+  <flow id="busWE" type="bus" line="L2" begin="40" end="900" period="75" from="E2C" to="C2W" departLane="best" departSpeed="max"/>
+</routes>

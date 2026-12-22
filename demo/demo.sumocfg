@@ -1,0 +1,6 @@
+<configuration>
+  <input><net-file value="demo.net.xml"/><route-files value="demo.rou.xml"/>
+    <additional-files value="tls_states.add.xml"/></input>
+  <time><begin value="0"/><end value="1200"/></time>
+  <report><no-step-log value="true"/></report>
+</configuration>

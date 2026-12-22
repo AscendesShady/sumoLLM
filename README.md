@@ -1,0 +1,67 @@
+# sumoLLM
+
+An AI model, a simple rule or you decide, bus by bus, whether a bus gets priority at the traffic lights of any
+[Eclipse SUMO](https://eclipse.dev/sumo/) scenario. A control panel runs beside the real sumo-gui.
+
+## Start
+
+1. Download this folder (**Code > Download ZIP**, then extract it) or clone it.
+2. Double-click **`sumoLLM.bat`** (Windows 10 or 11).
+3. In the panel, open a `.sumocfg`, such as `demo/demo.sumocfg`, choose who decides and press **Start**.
+
+The first start needs the internet and takes a few minutes. It installs what is missing: Python 3.12, the Python packages
+and SUMO 1.24.0 (about 160 MB). A SUMO that is already installed, with `SUMO_HOME` set, is used instead.
+
+You, the rule, always and never need nothing more. The AI needs a model.
+
+## AI models
+
+| Kind | What to do |
+|---|---|
+| [Ollama](https://ollama.com) | Install it and pull a chat model, such as `ollama pull gemma4:e4b`. The panel lists what is installed. |
+| `.gguf` files | `winget install ggml.llamacpp`. The panel looks for chat models on this computer's drives and lists them; **Choose .gguf file…** takes any other. |
+| A llama.cpp server | Start it with `--jinja`, then choose `llamacpp`. Address: `LLAMACPP_URL`, by default `http://127.0.0.1:8080/v1`. |
+| Cloud | Set `GEMINI_API_KEY`, `XAI_API_KEY`, `OPENAI_API_KEY` or `JEV_API_KEY` as an environment variable before starting. The facts about each bus are then sent to that service. |
+
+A model should support tool calls and fit in the graphics card's memory; one that doesn't fit answers slowly.
+
+## What it does
+
+| Option | For the bus |
+|---|---|
+| TSP | A longer or an earlier green |
+| DBL | The kerb lane reserved while the bus passes; signals untouched |
+| DBL-CLEAR | The kerb lane gets its own green to clear the queue ahead of the bus |
+
+Each bus that comes near a signal raises one request. The decider reads the facts in plain sentences and answers TRUE or
+FALSE. TRUE only permits: fixed limits (minimum greens, a cap on extensions, no closing of an occupied lane) always
+hold, and a failed or late answer changes nothing.
+
+SUMO runs in real time, because the model thinks in real time. **Full speed** is for tests and batches; an answer's
+latency is still counted.
+
+Every run saves its decisions, trips and an Excel file in `runs/`.
+
+## Command line
+
+```
+sumoLLM.bat --cfg demo\demo.sumocfg --option tsp --decider rule --seed 42 --headless --fast
+sumoLLM.bat --cfg demo\demo.sumocfg --option tsp --decider system2 --model gemma4:e4b --seed 42 --gui
+sumoLLM.bat campaign --cfg demo\demo.sumocfg --model gemma4:e4b --seeds 42-51
+```
+
+A campaign runs every option with always, the rule and the model over the same seeds, and compares them with no priority
+at all. `--help` after either form lists the rest.
+
+SUMO writes a scenario's own outputs beside its `.sumocfg`; work on a copy if that matters.
+
+## Tests
+
+```
+venv\Scripts\python -m pip install pytest
+venv\Scripts\python -m pytest test_sumollm.py -q
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE). SUMO is a separate program under its own license (EPL-2.0).

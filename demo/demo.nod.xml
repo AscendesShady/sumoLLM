@@ -1,0 +1,4 @@
+<nodes>
+  <node id="C" x="0" y="0" type="traffic_light"/>
+  <node id="W" x="-350" y="0"/><node id="E" x="350" y="0"/><node id="N" x="0" y="300"/><node id="S" x="0" y="-300"/>
+</nodes>

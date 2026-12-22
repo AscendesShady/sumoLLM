@@ -1,0 +1,11 @@
+# made here
+venv/
+runs/
+__pycache__/
+.pytest_cache/
+demo/tls_states.xml
+# models and keys
+*.gguf
+.env
+# private working notes
+HANDOFF.md
