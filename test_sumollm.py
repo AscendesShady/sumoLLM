@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -361,6 +362,41 @@ def test_campaign_pairs_its_seeds_and_goes_on(cfg, tmp_path):
     assert abs(row[title.index("Mean difference (s/person)")] - sum(gaps) / 3) < 1e-9
 
 
+def test_batch_settings(tmp_path, cfg):
+    for text in ("", "5-3", "a", "1-2-3", "1-99999", str(2 ** 31)):
+        with pytest.raises(ValueError):
+            campaign.seeds_of(text)
+    assert list(campaign.label_models([("system2", "a:1")])) == ["model"]
+    assert list(campaign.label_models([("system2", "a:1"), ("system1", "a:1"), ("system2", "x/b.gguf")])) == ["a:1", "a:1+", "b.gguf"]
+    kept = tmp_path / "campaign.json"
+    kept.write_text(json.dumps({"cfg": "other", "options": ["tsp"], "model": None, "system": "system2"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="other settings"):
+        campaign.batch(cfg, [1], ["tsp"], out=tmp_path)
+
+
+def test_a_stopped_run_leaves_nothing_behind(tmp_path):
+    """Stopped at any moment, also just as it starts something of its own."""
+    child = f"import time, pathlib; time.sleep(2.5); pathlib.Path(r'{tmp_path}', 'alive').write_text('')"
+    parent = f"import subprocess, sys\nwhile True: subprocess.Popen([sys.executable, '-c', {child!r}]).poll(); __import__('time').sleep(.2)"
+    tree = campaign.Tree([sys.executable, "-c", parent], subprocess.DEVNULL)
+    time.sleep(1.5)
+    tree.end()
+    tree.close()
+    time.sleep(3)
+    assert tree.process.poll() is not None and not (tmp_path / "alive").exists()
+
+
+def test_batch_skips_models_that_answer_nothing(cfg, tmp_path):
+    """Two models in one batch, neither there: no arm of theirs may appear, for it would be the baseline."""
+    heard = []
+    models = [("system2", "sumollm-no-such-model:a"), ("system2", "sumollm-no-such-model:b")]
+    out, book, missing = campaign.batch(cfg, [1, 2], ["tsp"], models, out=tmp_path / "b", end=300,
+                                        told=lambda *news: heard.append(news))
+    assert [(done, total) for done, total, _ in heard] == [(n, 10) for n in range(1, 11)]
+    assert len(missing) == 4 and sum("skipped" in line for *_, line in heard) == 2
+    assert [row[0] for row in read_xlsx(book)["Arms"][1:]] == ["never", "tsp always", "tsp rule"]
+
+
 QUESTIONS = {"a": "?", "b": "?"}
 
 
@@ -395,10 +431,16 @@ def panel(cfg, tmp_path, monkeypatch):
     tk = pytest.importorskip("tkinter")
     import gui
     gc.collect()  # the last panel, on this thread: Tk breaks when another thread clears it away
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("no display")
+    for tries_left in (2, 1, 0):
+        try:
+            root = tk.Tk()
+            break
+        except tk.TclError as exc:
+            if "display" in str(exc):
+                pytest.skip("no display")
+            if not tries_left:  # Windows now and then doesn't find Tk's own files for a moment
+                raise
+            gui.time.sleep(0.5)
     monkeypatch.setattr(run, "HERE", tmp_path)  # its runs/ folder
     monkeypatch.setattr(decide, "available_models", lambda system: [])
     monkeypatch.setattr(gui.Window, "search_ggufs", lambda self: None)
@@ -505,6 +547,27 @@ def test_panel_tells_of_an_empty_run_and_fits_a_low_window(panel):
     panel.root.update()
     button, window = panel.show_button, panel.root
     assert button.winfo_rooty() + button.winfo_height() <= window.winfo_rooty() + window.winfo_height()
+
+
+def test_panel_runs_a_batch_stops_it_and_goes_on(panel):
+    panel.open_batch()
+    batch = panel.batch
+    batch.seeds.set("5-3")
+    assert "Can't read" in batch.plan["text"] and batch.go_button["state"] == "disabled"
+    batch.seeds.set("1-4")
+    assert batch.plan["text"].startswith("12 runs: 4 seeds × 3") and batch.settings()["end"] == 500
+    batch.go()
+    assert panel.go_button["state"] == "disabled" and "batch" in panel.why["text"]
+    panel.until(lambda: batch.done)
+    batch.go()
+    panel.until(lambda: not batch.running)
+    assert batch.missing and batch.go_button["text"] == "▶ Continue" and panel.go_button["state"] == "normal"
+    kept = {p: p.stat().st_mtime_ns for p in batch.out.glob("*/summary.json")}
+    batch.go()
+    panel.until(lambda: not batch.running, 120)
+    assert batch.out.is_dir() and not batch.missing and batch.go_button["text"] == "▶ Start batch"
+    assert kept and all(p.stat().st_mtime_ns == t for p, t in kept.items()), "a finished run was run again"
+    assert len(read_xlsx(batch.book)["Runs"]) == 1 + 12
 
 
 def test_panel_adds_a_control(panel, own_controls):

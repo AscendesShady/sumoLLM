@@ -34,6 +34,7 @@ import sumo_home  # noqa: F401  (before sumolib and traci: it finds them)
 import sumolib
 import traci
 
+import campaign
 import controls
 import decide
 import run
@@ -260,7 +261,177 @@ class Run(threading.Thread):
             asked=len(asked), true=sum(r.result["answer"] for r in asked))
 
 
+class Batch:
+    """The window of a batch: which controls and models, over which seeds; then its progress. The batch itself is
+    campaign.py's, on a thread; its runs are processes of their own. Closed during a batch, the window only hides."""
+
+    def __init__(self, window):
+        self.window, self.thread, self.stop, self.done, self.total = window, None, None, 0, 0
+        self.out = self.last = self.book = None  # the last batch's folder and settings: the same ones go on with it
+        px, box = window.px, tk.Toplevel(window.root, bg=BG)
+        self.box = box
+        box.title("Batch run")
+        box.transient(window.root)
+        box.geometry(f"+{window.root.winfo_rootx() + px(40)}+{window.root.winfo_rooty() + px(40)}")
+        box.protocol("WM_DELETE_WINDOW", box.withdraw)
+        box.bind("<Escape>", lambda _: box.withdraw())
+        body = window.card(box, "Batch run", pady=px(8))
+        self.scenario = window.label(body)
+        window.label(body, "Every seed runs without priority, then each control with always yes, the rule and the models "
+                           "you choose. Runs go at full speed, without sumo-gui.")
+        self.ticks, self.seeds, self.end = {}, tk.StringVar(value="42-46"), tk.StringVar(value=window.end.get())
+        self.tick_row = window.row(body)
+        window.label(body, "AI models (click to choose; none is fine)")
+        frame = window.row(body)
+        self.models = tk.Listbox(frame, selectmode="multiple", exportselection=False, height=6, bg=ROW, fg=TEXT, font=BODY,
+                                 selectbackground=ACCENT, selectforeground=TEXT, disabledforeground=DIM, relief="flat",
+                                 highlightthickness=1, highlightbackground=CARD, highlightcolor=TEXT, activestyle="dotbox")
+        bar = ttk.Scrollbar(frame, command=self.models.yview)
+        self.models.config(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.models.pack(side="left", fill="x", expand=True)
+        self.models.bind("<<ListboxSelect>>", lambda _: self.refresh())
+        self.entries = [window.entry(body, "Seeds, e.g. 42-46, 50", self.seeds),
+                        window.entry(body, "End at time (s), optional", self.end)]
+        self.plan = window.label(body)
+        self.bar = ttk.Progressbar(body, style="Horizontal.TProgressbar")
+        self.bar.pack(fill="x", pady=px(4))
+        self.status = window.label(body)
+        row = window.row(body)
+        self.go_button = window.button(row, "", self.go)
+        self.open_button = window.button(row, "Open Excel", lambda: os.startfile(self.book))
+        for variable in (self.seeds, self.end):
+            variable.trace_add("write", lambda *_: self.refresh())
+        self.show()
+        if window.who.get() == "ai" and window.model.get() in self.models.get(0, "end"):
+            self.models.selection_set(self.models.get(0, "end").index(window.model.get()))
+            self.refresh()
+
+    @property
+    def running(self):
+        return self.thread is not None
+
+    def show(self):
+        """In front, with the controls and models there are now."""
+        for option, control in controls.ALL.items():
+            if option not in self.ticks:
+                self.ticks[option] = tk.BooleanVar(value=option == self.window.option.get())
+                tk.Checkbutton(self.tick_row, text=control.name, variable=self.ticks[option], command=self.refresh, bg=CARD,
+                               fg=TEXT, selectcolor=ROW, font=BODY, activebackground=CARD, activeforeground=TEXT,
+                               disabledforeground=DIM, anchor="w").grid(row=(len(self.ticks) - 1) // 3,
+                                                                        column=(len(self.ticks) - 1) % 3, sticky="w")
+        self.list_models()
+        self.refresh()
+        self.box.deiconify()
+        self.box.lift()
+
+    def list_models(self):
+        """Add the models found since; those listed keep their place, and so stay chosen."""
+        state = self.models["state"]
+        self.models.config(state="normal")
+        for entry in [*self.window.names, *self.window.ggufs]:
+            if entry not in self.models.get(0, "end"):
+                self.models.insert("end", entry)
+        self.models.config(state=state)
+
+    def settings(self):
+        """What campaign.batch is to do. ValueError: what is wrong with the form."""
+        window, end = self.window, self.end.get().strip()
+        if not window.nodes:
+            raise ValueError("Open a scenario with signals first.")
+        options = [option for option, tick in self.ticks.items() if tick.get()]
+        if not options:
+            raise ValueError("Tick at least one control.")
+        if end and not (end.isdigit() and int(end)):
+            raise ValueError("The end time is a whole number of seconds.")
+        models = [window.model_of(self.models.get(i)) for i in self.models.curselection()]
+        return {"cfg": window.cfg, "seeds": campaign.seeds_of(self.seeds.get()), "options": options, "models": models,
+                "end": int(end) if end else None}
+
+    def refresh(self):
+        going, window = self.running, self.window
+        plan, ready = "", False
+        try:
+            wanted = self.settings()
+            arms, seeds = 1 + len(wanted["options"]) * (2 + len(wanted["models"])), len(wanted["seeds"])
+            plan = f"{arms * seeds} runs: {seeds} seed{'' if seeds == 1 else 's'} × {arms} ways to decide."
+            plan += f" AI: {', '.join(short(model) for _, model in wanted['models'])}." if wanted["models"] else ""
+            plan += " One seed can't be tested for significance; take several." if seeds == 1 else ""
+            ready = not window.running
+            plan += "" if ready or going else " Waiting for the run in the panel to end."
+        except ValueError as exc:
+            wanted, plan = None, str(exc)
+        self.scenario.config(text=window.cfg_label["text"])
+        if not going:
+            self.plan.config(text=plan, fg=DIM if wanted else NO)
+        for widget in (*self.entries, self.models, *self.tick_row.winfo_children()):
+            widget.config(state="disabled" if going else "normal")
+        stopping = going and self.stop.is_set()
+        again = self.missing and wanted is not None and self.last == self.but_seeds(wanted)
+        self.go_button.config(text="Stopping…" if stopping else "■ Stop" if going else "▶ Continue" if again else "▶ Start batch",
+                              bg=STOP if going else GREEN if ready else OFF,
+                              state="disabled" if stopping or not (going or ready) else "normal")
+        self.open_button.config(state="normal" if self.book and not going else "disabled")
+        self.bar.config(maximum=max(self.total, 1), value=self.done)
+
+    missing = ()  # the runs a stopped or failed batch still lacks
+
+    @staticmethod
+    def but_seeds(settings):
+        return {key: value for key, value in settings.items() if key != "seeds"}
+
+    def go(self):
+        if self.running:
+            self.stop.set()
+            self.status.config(text="Stopping. The finished runs are kept and compared.", fg=TEXT)
+            return self.window.refresh()
+        wanted = self.settings()
+        if not (self.missing and self.last == self.but_seeds(wanted)):
+            self.out = run.HERE / "runs" / f"campaign_{self.window.cfg.parent.name}_{time.strftime('%Y%m%d_%H%M%S')}"
+        self.last, self.stop, self.book, self.missing = self.but_seeds(wanted), threading.Event(), None, ()
+        self.done, self.total = 0, 0
+        self.status.config(text="Starting…", fg=TEXT)
+        found, stop, out = self.window.found, self.stop, self.out
+
+        def work():
+            try:
+                _, book, missing = campaign.batch(
+                    **wanted, out=out, stop=stop, jobs=max(1, min(6, (os.cpu_count() or 2) // 2)),
+                    told=lambda *news: found.put(lambda: self.heard(*news)))
+                found.put(lambda: self.finished(book, missing))
+            except Exception as exc:
+                text = str(exc) or type(exc).__name__
+                found.put(lambda: self.finished(None, (), text))
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+        self.window.refresh()
+
+    def heard(self, done, total, line):
+        self.done, self.total = done, total
+        if not self.stop.is_set():
+            self.status.config(text=f"{done} of {total} runs. Last: {line}", fg=TEXT if line.endswith("done") else WAIT)
+        self.window.refresh()
+
+    def finished(self, book, missing, error=None):
+        stopped, self.thread = self.stop.is_set(), None
+        self.book, self.missing = book, missing
+        if error:
+            text, colour = f"The batch failed: {error}", NO
+        elif missing:
+            text = (f"{'Stopped' if stopped else 'Finished'}, with {len(missing)} runs missing"
+                    + ("" if stopped else f" ({', '.join(missing[:3])}{'…' if len(missing) > 3 else ''})")
+                    + f". The others are compared in {book.name}. Continue does the missing ones.")
+            colour = WAIT
+        else:
+            text, colour = f"Finished. Saved: {book.name}", YES
+        self.status.config(text=text, fg=colour)
+        self.window.say(f"Batch: {text}", colour)
+        self.window.refresh()
+
+
 class Window:
+    batch = None  # its window, once opened
+
     def __init__(self, root, cfg=None):
         self.root, self.nodes, self.job, self.saved = root, None, None, None
         self.cfg = self.last = self.told_row = None
@@ -308,6 +479,8 @@ class Window:
         for name in ("Treeview", "TCombobox"):
             style.configure(name, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
         style.map("Treeview", background=[("selected", ACCENT)], foreground=[("selected", TEXT)])
+        style.configure("Horizontal.TProgressbar", background=YES, troughcolor=ROW, bordercolor=BORDER, lightcolor=YES,
+                        darkcolor=YES)
         style.map("TCombobox", fieldbackground=[("readonly", ROW)], foreground=[("readonly", TEXT)])
         # a plain thumb, which disappears when there is nothing to scroll
         style.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
@@ -424,12 +597,23 @@ class Window:
         self.go_button = self.button(row, "", self.go)
         self.stop_button = self.button(row, "■ Stop", self.stop, STOP)
         self.why = self.label(body)  # why Start can't be pressed
+        self.batch_button = self.button(self.row(body), "", self.open_batch)
         self.results = self.card(panel, "Results")  # shown after a run
         self.result = self.label(self.results)
         row = self.row(self.results)
         self.export_button = self.button(row, "Export Excel…", self.export, ACCENT)
         self.show_button = self.button(row, "Open Excel", lambda: os.startfile(self.saved))
         self.bind_column(panel)
+
+    def open_batch(self):
+        if self.batch is None:
+            self.batch = Batch(self)
+        else:
+            self.batch.show()
+
+    @property
+    def batching(self):
+        return self.batch is not None and self.batch.running
 
     def list_controls(self):
         """A button for every control there is, three in a row."""
@@ -570,14 +754,21 @@ class Window:
                            state="normal" if nodes else "disabled")
         for box in (*self.inputs, self.open_button, self.new_button):
             box.config(state="disabled" if going else "normal")
-        self.open_button.config(bg=OFF if going or self.nodes else ACCENT)
+        self.open_button.config(bg=OFF if going or self.nodes else ACCENT,
+                                state="disabled" if going or self.batching else "normal")
         started = going and self.last is not None
         self.go_button.config(
             text="▶ Start" if not going else "Loading…" if not started else "▶ Resume" if self.job.paused else "⏸ Pause",
-            state="normal" if self.nodes and (started or not going) else "disabled",
-            bg=GREEN if self.nodes and (not going or self.job.paused) else OFF)
-        self.why.config(text="Open a scenario first." if self.nodes is None else "This network has no signals.")
-        self.show(self.why, not self.nodes and not going, fill="x")
+            state="normal" if self.nodes and not self.batching and (started or not going) else "disabled",
+            bg=GREEN if self.nodes and not self.batching and (not going or self.job.paused) else OFF)
+        self.why.config(text="Open a scenario first." if self.nodes is None else "This network has no signals."
+                        if not self.nodes else "A batch is running. Start waits for it.")
+        self.show(self.why, (not self.nodes or self.batching) and not going, fill="x", before=self.batch_button.master)
+        self.batch_button.config(text="Batch run…" if not self.batching else
+                                 f"Batch: {self.batch.done} of {self.batch.total or '…'} runs",
+                                 state="normal" if self.nodes else "disabled")
+        if self.batch:
+            self.batch.refresh()
         self.show(self.stop_button, going, side="left", fill="x", expand=True, padx=1, pady=1)
         self.stop_button.config(state="disabled" if going and self.job.stopped else "normal",
                                 text="Stopping…" if going and self.job.stopped else "■ Stop")
@@ -620,6 +811,8 @@ class Window:
         def listed(names, local):
             self.names = names
             self.models.config(values=[*names, *self.ggufs, CHOOSE_GGUF])
+            if self.batch:
+                self.batch.list_models()
             if local and not self.model.get():
                 self.model.set(TRIED_MODEL if TRIED_MODEL in local else local[0])
                 self.chosen = self.model.get()
@@ -645,6 +838,8 @@ class Window:
             entry += f" ({Path(path).parent.name})"
         self.ggufs[entry] = path
         self.models.config(values=[*self.names, *self.ggufs, CHOOSE_GGUF])
+        if self.batch:
+            self.batch.list_models()
         return entry
 
     def pick_model(self):
@@ -701,8 +896,12 @@ class Window:
             return self.manual
         if who != "ai":
             return decide.Decider(who)
-        kind, _, model = self.model.get().partition(": ")
-        return decide.Decider("system1" if kind == KIND_NAMES["system1"] else "system2", self.ggufs.get(self.model.get(), model))
+        return decide.Decider(*self.model_of(self.model.get()))
+
+    def model_of(self, entry):
+        """(system, model) of an entry of the list of models."""
+        kind, _, model = entry.partition(": ")
+        return "system1" if kind == KIND_NAMES["system1"] else "system2", self.ggufs.get(entry, model)
 
     def go(self):
         """The one button of a run: start, pause, resume."""
@@ -865,15 +1064,19 @@ class Window:
             self.say(f"Exported to {copy}", YES)
 
     def quit(self):
-        if self.running and not self.quitting:  # let it save what it has, then go; closed again: go at once
+        if (self.running or self.batching) and not self.quitting:  # let it save what it has, then go; closed again: go at once
             self.quitting = True
-            self.stop()
+            if self.batching:
+                self.batch.stop.set()
+                self.say("Stopping the batch. The finished runs are kept.")
+            else:
+                self.stop()
             self.leave()
         else:
             self.root.destroy()
 
     def leave(self):
-        if self.running:
+        if self.running or self.batching:
             self.root.after(200, self.leave)
         else:
             self.root.destroy()

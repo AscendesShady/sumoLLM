@@ -73,8 +73,16 @@ sumoLLM.bat --cfg demo\demo.sumocfg --option tsp --decider system2 --model gemma
 sumoLLM.bat campaign --cfg demo\demo.sumocfg --model gemma4:e4b --seeds 42-51
 ```
 
-A campaign runs every option with always, the rule and the model over the same seeds, and compares them with no priority
-at all. `--help` after either form lists the rest.
+## Batch runs
+
+**Batch run…** in the panel runs many seeds unattended: choose the controls, any number of models and the seeds
+(`42-46, 50`). Every seed runs once without priority, and per control with always yes, the rule and each model. Runs go at
+full speed without sumo-gui; answers still take effect after their latency. The Excel file compares them seed by seed.
+
+**Stop** keeps the finished runs and compares them; **Continue** does the rest. A model that answers nothing is left out
+rather than counted as FALSE. `campaign` is the same from the command line: `--model` takes several names, `--end` cuts
+every run at a time, and `--out` with an existing folder goes on with a batch, also after the panel was closed. `--help`
+after either form lists the rest.
 
 SUMO writes a scenario's own outputs beside its `.sumocfg`; work on a copy if that matters.
 
