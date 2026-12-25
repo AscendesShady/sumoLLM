@@ -216,7 +216,7 @@ class Run(threading.Thread):
         """What sumo-gui shows of the decisions; only what changed is sent."""
         if self.painted is None:
             self.painted = {}
-            for tls in traci.trafficlight.getIDList():
+            for tls in snap.signals:
                 ends = [traci.lane.getShape(lane)[-1] for lane in set(traci.trafficlight.getControlledLanes(tls))]
                 if ends:
                     self.places[tls] = tuple(sum(p[i] for p in ends) / len(ends) for i in (0, 1))
@@ -256,7 +256,7 @@ class Run(threading.Thread):
             elif answer == "FALSE" and ctl.now - r.end["time_s"] < 4:  # a refused bus stays red this long
                 buses[r.bus] = answer
         return SimpleNamespace(
-            t=ctl.now, bus_ids=[v for v in ctl.live if ctl.is_bus.get(v)], held={lane for lane, how in ctl.control.lanes().items() if how == "reserved"}, nodes=nodes, buses=buses,
+            signals=ctl.net.signals, t=ctl.now, bus_ids=[v for v in ctl.live if ctl.is_bus.get(v)], held={lane for lane, how in ctl.control.lanes().items() if how == "reserved"}, nodes=nodes, buses=buses,
             rows=rows, clearing={lane for lane, how in ctl.control.lanes().items() if how == "cleared"}, teleports=ctl.teleports,
             asked=len(asked), true=sum(r.result["answer"] for r in asked))
 
@@ -566,6 +566,8 @@ class Window:
         panel = self.scrolled(root, self.px(310))
         body = self.card(panel, "Scenario")
         self.cfg_label = self.label(body, "None open")
+        self.found_label, self.problem_label = self.label(body), self.label(body)  # what check.py finds in it
+        self.problem_label.config(fg=WAIT)
         self.open_button = self.button(self.row(body), "Open .sumocfg…", self.browse, ACCENT)
         body = self.card(panel, "Priority")
         self.option_rows = self.row(body)
@@ -742,6 +744,8 @@ class Window:
             loading = self.pending and self.pending[0] == key
             button.config(bg=ACCENT if key == who else OFF, text=WHO[key] + (" (loading…)" if loading else ""))
         self.option_help.config(text=controls.ALL[self.option.get()].help)
+        for label in (self.found_label, self.problem_label):
+            self.show(label, bool(label["text"]), fill="x", before=self.open_button.master)
         self.show(self.for_ai, who == "ai" or self.choosing or bool(self.pending and self.pending[0] == "ai"), fill="x")
         self.show(self.for_you, who == "manual", fill="x")
         self.rule_told.config(text="TRUE when every deciding fact holds; no model." if who == "rule" else "")
@@ -885,7 +889,30 @@ class Window:
             self.node_table.insert("", "end", iid=node)
         self.say("Choose the priority and who decides, then Start." if nodes else
                  "This network has no signals, so there is nowhere to give priority.", TEXT if nodes else WAIT)
+        self.found_label.config(text="Looking at its buses and signals…" if nodes else "")
+        self.problem_label.config(text="")
         self.refresh()
+        if nodes:
+            self.check(path)
+
+    def check(self, path):
+        """What check.py finds in the scenario, by a process of its own: a city's takes a while."""
+        def look():
+            process = subprocess.run([sys.executable, "-X", "utf8", str(Path(__file__).with_name("check.py")), str(path),
+                                      "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                                     errors="replace", creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+            try:
+                found = json.loads(process.stdout.splitlines()[-1])
+            except (IndexError, ValueError):
+                found = {"facts": [], "problems": ["Its buses and signals couldn't be checked."]}
+            self.found.put(lambda: self.checked(path, found))
+        threading.Thread(target=look, daemon=True).start()
+
+    def checked(self, path, found):
+        if path == self.cfg:
+            self.found_label.config(text="\n".join(found["facts"][1:]))
+            self.problem_label.config(text="\n".join(found["problems"]))
+            self.refresh()
 
     def pick_option(self, option):
         self.option.set(option)

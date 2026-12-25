@@ -37,6 +37,19 @@ Each bus that comes near a signal raises one request. The decider reads the fact
 FALSE. TRUE only permits: fixed limits (minimum greens, a cap on extensions, no closing of an occupied lane) always
 hold, and a failed or late answer changes nothing.
 
+## Any region
+
+A scenario of any city works, driving on the left or the right. When one is opened, the panel tells what it found: its
+buses, the signals they pass, the approaches with a kerb lane for them, and what is missing. `sumoLLM.bat check x.sumocfg`
+tells the same. A scenario needs:
+
+- signals for road traffic. Level crossings and rail signals are left alone;
+- vehicles whose type has `vClass="bus"` (or `coach`): only these ask for priority;
+- for DBL and DBL-CLEAR, a second lane for road traffic and 50 m of road before the signal. Footpaths and cycle lanes
+  beside the kerb are not counted as lanes.
+
+A chat model is asked about one bus at a time. In a large city many buses ask at once, and a slow model's answers come late.
+
 ## What the decider reads
 
 When a run starts, `network.py` indexes the network: every signal, the lanes it serves, their length, speed and green time,
@@ -70,6 +83,7 @@ Every run saves its decisions, trips and an Excel file in `runs/`.
 ```
 sumoLLM.bat --cfg demo\demo.sumocfg --option tsp --decider rule --seed 42 --headless --fast
 sumoLLM.bat --cfg demo\demo.sumocfg --option tsp --decider system2 --model gemma4:e4b --seed 42 --gui
+sumoLLM.bat check demo\demo.sumocfg
 sumoLLM.bat campaign --cfg demo\demo.sumocfg --model gemma4:e4b --seeds 42-51
 ```
 

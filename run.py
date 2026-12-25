@@ -58,6 +58,7 @@ class Request:
         self.actions, self.end, self.applied_at = [], None, None
         self.decider = None  # who was asked: it can change during a run (the panel)
         self.adjusted = False
+        self.kept_to = None  # DBL: the number of the kerb lane the bus was last sent to
         self.eta_at = None  # sim time the bus was expected at the stop line when asked: who is served first
 
     def record(self):
@@ -155,6 +156,8 @@ class Controller:
 
     def next_tls(self, bus, tls=None):
         for entry in traci.vehicle.getNextTLS(bus):
+            if entry[0] in self.net.rail:
+                break  # a level crossing comes first: no priority there, nor beyond it until the bus is over
             if tls is None or entry[0] == tls:
                 return entry
             break  # only the next signal counts: a request for a later one waits for its own check-in
@@ -165,7 +168,8 @@ class Controller:
         Simulation.route_ahead gives them: the queue on its road, its signal for the bus, and whether a lane is being
         cleared there."""
         found = []
-        for tls, link, distance, state_now in traci.vehicle.getNextTLS(bus)[1:3]:
+        ahead = [entry for entry in traci.vehicle.getNextTLS(bus) if entry[0] not in self.net.rail]
+        for tls, link, distance, state_now in ahead[1:3]:
             links = traci.trafficlight.getControlledLinks(tls)[link]
             edge = traci.lane.getEdgeID(links[0][0]) if links else None
             state = self.road_state(edge) if edge else {"queue_share": 0.0, "saturation": 0.0}

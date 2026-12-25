@@ -9,7 +9,13 @@ MIN_APPROACH_M = 50.0  # shorter than this between signals is part of a junction
 # on it, and a queue is never judged against less (one car would "reach back" along a 12 m stub). A knob to tune.
 ROAD_BACK_M = 250.0  # how far back from a signal a road is followed, when no other signal comes first
 HEADWAY_S = 2.0  # a queue discharges one vehicle a lane this often (HCM's 1,800 vehicles an hour of green): a knob
+RAIL_TYPES = (1, 2)  # SUMO's rail signals and level crossings: signals to TraCI, but a train decides them. Never touched
 VEHICLE_M = 7.5  # a car and its gap: a lane's storage
+
+
+def index_of(lane):
+    """A lane's number on its edge."""
+    return int(lane.rsplit("_", 1)[1])
 
 
 def is_green(state):
@@ -18,9 +24,11 @@ def is_green(state):
 
 class Network:
     def __init__(self):
-        self._logics, self._links, self._roads, self._lanes, self._lengths = {}, {}, {}, {}, {}
-        self.signals = traci.trafficlight.getIDList()
-        self.signal_edges = {traci.lane.getEdgeID(lane) for tls in self.signals
+        self._logics, self._links, self._roads, self._lanes, self._lengths, self._open = {}, {}, {}, {}, {}, {}
+        every = traci.trafficlight.getIDList()
+        self.rail = {tls for tls in every if any(lg.type in RAIL_TYPES for lg in traci.trafficlight.getAllProgramLogics(tls))}
+        self.signals = [tls for tls in every if tls not in self.rail]
+        self.signal_edges = {traci.lane.getEdgeID(lane) for tls in every
                              for lane in traci.trafficlight.getControlledLanes(tls)}
         self.approaches = {}  # edge -> (its signal, the lanes that signal serves)
         for tls in self.signals:
@@ -38,17 +46,34 @@ class Network:
         return self._logics[key]
 
     def links(self, tls):
-        """[(link index, incoming lane, outgoing lane)] of a signal, road lanes only."""
+        """[(link index, incoming lane, outgoing lane)] of a signal, road lanes only: no footpath, cycle lane or rail."""
         if tls not in self._links:
             self._links[tls] = [(index, links[0][0], links[0][1])
                                 for index, links in enumerate(traci.trafficlight.getControlledLinks(tls))
-                                if links and not links[0][0].startswith(":")]
+                                if links and not links[0][0].startswith(":")
+                                and (self.open_to(links[0][0], "bus") or self.open_to(links[0][0], "passenger"))]
         return self._links[tls]
 
+    def open_to(self, lane, vclass):
+        """Whether the network lets a class of vehicles use a lane (as first read: a bus lane reserved later is still
+        open to buses)."""
+        if (lane, vclass) not in self._open:
+            allowed = traci.lane.getAllowed(lane)  # () for everyone, and for no one: then all are disallowed
+            self._open[lane, vclass] = vclass in allowed if allowed else vclass not in traci.lane.getDisallowed(lane)
+        return self._open[lane, vclass]
+
     def lanes(self, edge):
+        """An edge's lanes for road traffic, from the kerb on. SUMO counts from the kerb, left or right as the country
+        drives, but its lane 0 is often a footpath or a cycle lane: those are left out."""
         if edge not in self._lanes:
-            self._lanes[edge] = [f"{edge}_{i}" for i in range(traci.edge.getLaneNumber(edge))]
+            every = [f"{edge}_{i}" for i in range(traci.edge.getLaneNumber(edge))]
+            self._lanes[edge] = [lane for lane in every
+                                 if self.open_to(lane, "bus") or self.open_to(lane, "passenger")] or every
         return self._lanes[edge]
+
+    def kerb(self, edge):
+        """The lane beside the kerb: the first one for road traffic."""
+        return self.lanes(edge)[0]
 
     def length(self, lane):
         if lane not in self._lengths:

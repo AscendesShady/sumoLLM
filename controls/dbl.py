@@ -10,7 +10,7 @@ import traci
 
 import words
 from controls import MORE_RULE, ROUTE_QUESTIONS, ROUTE_RULES, Control, tool
-from network import MIN_APPROACH_M
+from network import MIN_APPROACH_M, index_of
 
 DBL_MAX_S = 60.0  # the longest one reservation or clearance lasts (ACMS CLEAR_MAX_S)
 DBL_CLASSES = ["bus", "emergency", "authority"]
@@ -38,8 +38,8 @@ class KerbLane(Control):
         """What both bus lanes read: (telemetry, the first sentences)."""
         edge = req.place
         message = self.ctl.bus_telemetry(req, self.ctl.next_tls(req.bus))
-        message["approach"], message["lane"], message["approach_edges"] = edge, f"{edge}_0", req.edges
-        message["bus"]["in_the_lane"] = message["bus"]["lane"] == 0
+        message["approach"], message["lane"], message["approach_edges"] = edge, self.ctl.net.kerb(edge), req.edges
+        message["bus"]["in_the_lane"] = traci.vehicle.getLaneID(req.bus) in map(self.ctl.net.kerb, req.edges)
         ahead = self.kerb_ahead(req)
         message["lane_ahead"] = {"vehicles": len(ahead), "queued": sum(s for _, s, _, _ in ahead)}
         message["road"] = self.ctl.road_state(edge)
@@ -54,19 +54,19 @@ class KerbLane(Control):
             return None
         links = traci.trafficlight.getControlledLinks(entry[0])[entry[1]]
         last = traci.lane.getEdgeID(links[0][0]) if links else None
-        route, index = traci.vehicle.getRoute(bus), traci.vehicle.getRouteIndex(bus)
+        route, index, kerb = traci.vehicle.getRoute(bus), traci.vehicle.getRouteIndex(bus), self.ctl.net.kerb
         if last not in route[index:]:
             return None
         end = route.index(last, index)
-        if end + 1 >= len(route) or not self.ctl.net.reaches(f"{last}_0", route[end + 1]):
+        if end + 1 >= len(route) or not self.ctl.net.reaches(kerb(last), route[end + 1]):
             return None  # the bus can't go on from the kerb lane
         edges = []  # back from the signal to the bus, while the kerb lane runs on into the next edge's kerb lane
         for edge in reversed(route[index:end + 1]):
-            runs_on = not edges or f"{edges[0]}_0" in (link[0] for link in traci.lane.getLinks(f"{edge}_0"))
-            if traci.edge.getLaneNumber(edge) < 2 or not runs_on:
+            runs_on = not edges or kerb(edges[0]) in (link[0] for link in traci.lane.getLinks(kerb(edge)))
+            if len(self.ctl.net.lanes(edge)) < 2 or not self.ctl.net.open_to(kerb(edge), "bus") or not runs_on:
                 return None  # not from here: the bus asks once it is on the part where the lane runs through
             edges.insert(0, edge)
-        if self.needs_cars and not any(self.open_to_cars(f"{edge}_0") for edge in edges):
+        if self.needs_cars and not any(self.open_to_cars(kerb(edge)) for edge in edges):
             return None  # already a bus lane: no general traffic to keep out
         if sum(self.ctl.net.length(f"{edge}_0") for edge in edges) < MIN_APPROACH_M:
             if (bus, last) not in self.ctl.seen:
@@ -91,13 +91,24 @@ class KerbLane(Control):
                 return req.edges.index(behind), float("inf")
         return None
 
+    def keep_to_kerb(self, req):
+        """Send the bus to the kerb lane, and again where that has another number on the next edge (a footpath begins)."""
+        road = traci.vehicle.getRoadID(req.bus)
+        if road.startswith(":"):
+            road = req.edges[min(self.bus_at(req)[0] + 1, len(req.edges) - 1)]
+        wanted = index_of(self.ctl.net.kerb(road))
+        if wanted != req.kept_to:
+            if req.kept_to is not None or traci.vehicle.getLaneIndex(req.bus) != wanted:
+                traci.vehicle.changeLane(req.bus, wanted, DBL_MAX_S)
+            req.kept_to = wanted
+
     def needs_kerb(self, vid, edges, index):
         """Whether a vehicle on edges[index] must be in the kerb lane there or further on, to make its turn."""
         route, at = traci.vehicle.getRoute(vid), traci.vehicle.getRouteIndex(vid)
         for step, edge in enumerate(edges[index:]):
             if route[at + step:at + step + 1] != (edge,) or at + step + 1 >= len(route):
                 return False  # it leaves the approach before this edge, or ends on it
-            if not self.ctl.net.reaches(f"{edge}_1", route[at + step + 1]):
+            if not self.ctl.net.reaches(self.ctl.net.lanes(edge)[1], route[at + step + 1]):
                 return True
         return False
 
@@ -107,7 +118,7 @@ class KerbLane(Control):
         start, position = self.bus_at(req) or (0, -1)
         found = []
         for index in range(start, len(req.edges)):
-            for vid in traci.lane.getLastStepVehicleIDs(f"{req.edges[index]}_0"):
+            for vid in traci.lane.getLastStepVehicleIDs(self.ctl.net.kerb(req.edges[index])):
                 if vid == req.bus or self.ctl.vtype(vid)[0] in BUS_CLASSES:
                     continue  # a bus ahead is the lane's intended user, never an obstruction
                 if index == start and traci.vehicle.getLanePosition(vid) <= position:
@@ -197,7 +208,7 @@ class Dbl(KerbLane):
         return dict.fromkeys(self.held, "reserved")
 
     def busy(self, tls, road):
-        return any(f"{part}_0" in self.held for part in road)
+        return any(self.ctl.net.kerb(part) in self.held for part in road)
 
     def finished(self, req):
         if req.adjusted:
@@ -211,8 +222,7 @@ class Dbl(KerbLane):
     def grant(self, req):
         if any(standing for _, standing, _, _ in self.kerb_ahead(req)):
             return self.ctl.finish(req, "REFUSED:obstructed")
-        if traci.vehicle.getLaneIndex(req.bus) != 0:
-            traci.vehicle.changeLane(req.bus, 0, DBL_MAX_S)
+        self.keep_to_kerb(req)
         req.adjusted = True
         self.reserve(req)
 
@@ -224,7 +234,7 @@ class Dbl(KerbLane):
         for index in range((self.bus_at(req) or (0, 0))[0], len(req.edges)):
             if any(at < index for _, _, _, at in ahead):
                 break
-            kerb = f"{req.edges[index]}_0"
+            kerb = self.ctl.net.kerb(req.edges[index])
             if not self.open_to_cars(kerb) or req.key in self.held.get(kerb, (None, ()))[1]:
                 continue
             if kerb not in self.held:
@@ -233,7 +243,7 @@ class Dbl(KerbLane):
             traci.lane.setAllowed(kerb, DBL_CLASSES)
             moved = [vid for vid, _, must_stay, at in ahead if at == index and not must_stay]
             for vid in moved:
-                traci.vehicle.changeLane(vid, 1, 3.0)
+                traci.vehicle.changeLane(vid, index_of(self.ctl.net.lanes(req.edges[index])[1]), 3.0)
             self.ctl.act(req, "RESERVE", lane=kerb, moved_out=moved)
 
     def follow(self, req):
@@ -244,11 +254,12 @@ class Dbl(KerbLane):
             return self.ctl.finish(req, "TIMEOUT")
         if any(standing for _, standing, _, _ in self.kerb_ahead(req)):
             return self.ctl.finish(req, "REVOKED:obstructed")
+        self.keep_to_kerb(req)
         self.release_lanes(req, req.edges[:at[0]])
         self.reserve(req)
 
     def release_lanes(self, req, edges):
-        for kerb in (f"{edge}_0" for edge in edges):
+        for kerb in map(self.ctl.net.kerb, edges):
             if req.key in self.held.get(kerb, (None, ()))[1]:
                 self.held[kerb][1].discard(req.key)
                 if not self.held[kerb][1]:

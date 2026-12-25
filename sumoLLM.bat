@@ -1,6 +1,7 @@
 @echo off
 rem sumoLLM: double-click for the panel, or drop a .sumocfg on this file.
 rem   sumoLLM.bat menu           questions in this console instead of the panel
+rem   sumoLLM.bat check x.sumocfg   what it finds in a scenario, and where the controls can act (check.py)
 rem   sumoLLM.bat campaign ...   many seeds, with statistics (campaign.py --help)
 rem   sumoLLM.bat --cfg ...      one run (run.py --help)
 rem The first time, it makes venv\ here and installs what is missing: Python 3.12 (winget, for this user), the packages of
@@ -38,6 +39,7 @@ echo SUMO isn't installed: getting it (about 160 MB)...
 if "%~1"=="" goto panel
 if /i "%~x1"==".sumocfg" goto panel
 if /i "%~1"=="menu" "%PY%" "%HERE%run.py" & goto done
+if /i "%~1"=="check" "%PY%" "%HERE%check.py" %* & goto done
 if /i "%~1"=="campaign" "%PY%" "%HERE%campaign.py" %* & goto done
 "%PY%" "%HERE%run.py" %*
 exit /b %errorlevel%

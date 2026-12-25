@@ -6,6 +6,7 @@
 import gc
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import sumo_home  # noqa: F401  (before sumolib)
 import sumolib
 
 import campaign
+import check
 import controls
 import decide
 import network
@@ -62,13 +64,13 @@ CFG = """<configuration>
 TLS_STATES = '<additional><timedEvent type="SaveTLSStates" source="C" dest="tls_states.xml"/></additional>'
 
 
-def write_scenario(folder, nodes, edges):
+def write_scenario(folder, nodes, edges, *options):
     folder.mkdir(exist_ok=True)
     for name, text in (("demo.nod.xml", nodes), ("demo.edg.xml", edges), ("demo.rou.xml", ROUTES),
                        ("demo.sumocfg", CFG), ("tls_states.add.xml", TLS_STATES)):
         (folder / name).write_text(text, encoding="utf-8")
     subprocess.run([sumolib.checkBinary("netconvert"), "-n", "demo.nod.xml", "-e", "demo.edg.xml",
-                    "-o", "demo.net.xml", "--no-turnarounds", "-W"], cwd=folder, check=True)
+                    "-o", "demo.net.xml", "--no-turnarounds", "-W", *options], cwd=folder, check=True)
     return folder / "demo.sumocfg"
 
 
@@ -295,6 +297,64 @@ def test_a_stub_between_two_signals_is_not_an_approach(tmp_path):
     assert all(q["queue_share"] < 0.75 for q in queues), "a car on the stub read as a queue reaching back"
 
 
+@pytest.fixture(scope="session")
+def footpath_cfg(tmp_path_factory):
+    """The demo as many cities have it: driving on the left, and a footpath as each road's lane 0."""
+    edges = EDGES.replace('speed="13.89"/>', 'speed="13.89" sidewalkWidth="2"/>')
+    return write_scenario(tmp_path_factory.mktemp("region") / "left", NODES, edges, "--lefthand")
+
+
+@pytest.mark.parametrize("option, action", [("dbl", "RESERVE"), ("dbl-clear", "LANE_GREEN")])
+def test_the_kerb_lane_is_not_the_footpath(footpath_cfg, tmp_path, option, action):
+    out, lines = run_arm(footpath_cfg, tmp_path, option, option, "always")
+    requests = [l for l in lines if l["type"] == "request" and l["asked_s"] is not None]
+    done = [a for l in requests for a in l["actions"] if a["action"] == action]
+    assert done and {l["telemetry"]["lane"] for l in requests} == {"W2C_1", "E2C_1"}
+    assert option == "dbl-clear" or {a["lane"] for a in done} == {"W2C_1", "E2C_1"}
+    assert any(l["telemetry"]["bus"]["in_the_lane"] for l in requests)
+    index = json.loads((out / "network.json").read_text(encoding="utf-8"))
+    assert list(index["C"]["approaches"]["W2C"]["lanes"]) == ["W2C_1", "W2C_2", "W2C_3"]
+    # always-yes DBL now and then strands a car in the wrong lane as the lane closes, footpath or not: not judged here
+    assert option == "dbl" or json.loads((out / "summary.json").read_text())["teleports"] == 0
+
+
+@pytest.fixture(scope="session")
+def crossing_cfg(tmp_path_factory):
+    """The demo with a railway over its western road."""
+    nodes = NODES.replace("</nodes>", '<node id="X" x="-150" y="0" type="rail_crossing"/><node id="RN" x="-150" y="200"/>'
+                                      '<node id="RS" x="-150" y="-200"/></nodes>')
+    west = '<edge id="W2C" from="W" to="C" numLanes="3" speed="13.89"/>'
+    rail = "".join(f'<edge id="{a}{b}" from="{a}" to="{b}" numLanes="1" speed="30" allow="rail"/>' for a, b in (("RN", "X"), ("X", "RS")))
+    edges = EDGES.replace(west, west.replace('to="C"', 'to="X"') + west.replace("W2C", "X2C").replace('from="W"', 'from="X"') + rail)
+    return write_scenario(tmp_path_factory.mktemp("region") / "rail", nodes, edges)
+
+
+@pytest.mark.parametrize("option", run.OPTIONS)
+def test_level_crossings_are_left_alone(crossing_cfg, tmp_path, option):
+    out, lines = run_arm(crossing_cfg, tmp_path, option, option, "always")
+    requests = [l for l in lines if l["type"] == "request"]
+    assert {l["junction"] for l in requests} == {"C"} and any(l["actions"] for l in requests)
+    assert set(json.loads((out / "network.json").read_text(encoding="utf-8"))) == {"C"}
+
+
+def test_check_tells_what_a_scenario_has_and_lacks(cfg, footpath_cfg, crossing_cfg, tmp_path):
+    for scenario, crossings in ((cfg, False), (footpath_cfg, False), (crossing_cfg, True)):
+        before = sorted(p.name for p in scenario.parent.iterdir())
+        found = check.check(scenario)
+        assert not found["problems"], found
+        text = "\n".join(found["facts"])
+        assert "1 signals" in text and "23 buses" in text and "pass 1 of the 1 signals" in text and "2 approaches with" in text
+        assert ("level crossing" in text) is crossings
+        assert sorted(p.name for p in scenario.parent.iterdir()) == before, "it only reads"
+    routes = (cfg.parent / "demo.rou.xml").read_text(encoding="utf-8")
+    for name, text, told in (("empty", "<routes/>", "No vehicles"),
+                             ("carless", routes.replace(' vClass="bus"', ""), "Named like buses")):
+        folder = tmp_path / name
+        shutil.copytree(cfg.parent, folder)
+        (folder / "demo.rou.xml").write_text(text, encoding="utf-8")
+        assert told in "\n".join(check.check(folder / "demo.sumocfg")["problems"])
+
+
 def test_a_turner_loaded_while_its_lane_is_reserved_does_not_end_the_run(tmp_path):
     """Right turners have only the kerb lane; SUMO quit when it loaded one while a reservation had it closed."""
     cfg = write_scenario(tmp_path / "turners", NODES, EDGES)
@@ -462,6 +522,8 @@ def panel(cfg, tmp_path, monkeypatch):
 
 
 def test_panel_by_hand_then_handed_over(panel):
+    panel.until(lambda: "23 buses" in panel.found_label["text"])
+    assert not panel.problem_label["text"]
     assert panel.nodes == ["C"] and not panel.for_ai.winfo_manager() and not panel.stop_button.winfo_manager()
     panel.pick_option("dbl-clear")
     assert panel.manual.on("C"), "Start on the defaults would be the baseline"
@@ -591,13 +653,13 @@ def test_a_refused_node_is_not_asking():
     def request(key, tls, result):
         return SimpleNamespace(key=key, option="tsp", tls=tls, bus=key, t0=1, result=result, end=None, actions=[], sentences={},
                                decider=gui.Manual())
-    ctl = SimpleNamespace(records=[], active=[], asking=request("c", "C", None), now=1, live=(), is_bus={},
+    ctl = SimpleNamespace(net=SimpleNamespace(signals=[]), records=[], active=[], asking=request("c", "C", None), now=1, live=(), is_bus={},
                           control=SimpleNamespace(lanes=dict), teleports=0,
                           answered=[request("a", "A", {"answer": False}), request("b", "B", {"answer": True})])
     assert gui.Run(None, None, None).look(ctl).nodes == {"B": "granted", "C": "asked"}
 
 
-@pytest.mark.parametrize("module", ["decide", "controls", "network", "run", "campaign"])
+@pytest.mark.parametrize("module", ["decide", "controls", "network", "run", "campaign", "check"])
 def test_each_module_starts_on_its_own(module):
     """The panel's search for .gguf files runs decide.py by itself."""
     subprocess.run([sys.executable, "-c", f"import {module}"], cwd=Path(run.__file__).parent, check=True)

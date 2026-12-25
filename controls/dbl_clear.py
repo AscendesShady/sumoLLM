@@ -52,7 +52,7 @@ class DblClear(KerbLane):
         self.lockout = {}  # junction -> no new clearance before this time: one per cycle, so no approach starves
 
     def lanes(self):
-        return {f"{clearing['req'].place}_0": "cleared" for clearing in self.clearing.values()}
+        return {self.ctl.net.kerb(clearing["req"].place): "cleared" for clearing in self.clearing.values()}
 
     def busy(self, tls, road):
         return tls in self.clearing
@@ -78,8 +78,7 @@ class DblClear(KerbLane):
 
     def grant(self, req):
         """A granted clearance: the bus keeps to the kerb lane; the junction serves it when free."""
-        if traci.vehicle.getLaneIndex(req.bus) != 0:
-            traci.vehicle.changeLane(req.bus, 0, DBL_MAX_S)
+        self.keep_to_kerb(req)
         req.eta_at = self.ctl.now + self.ctl.eta(req.bus, self.ctl.next_tls(req.bus)[2])
 
     def clear_waiting(self, tls):
@@ -138,7 +137,7 @@ class DblClear(KerbLane):
         elif mode == "all_red" and since >= clearing["all_red"] - 1e-9:
             if bus_gone:  # it went through before its lane was cleared
                 return self.clear_done(tls)
-            kerb = f"{req.place}_0"
+            kerb = self.ctl.net.kerb(req.place)
             green = ["r"] * len(state)
             for index, in_lane, _ in self.ctl.net.links(tls):
                 if in_lane == kerb:
@@ -191,3 +190,5 @@ class DblClear(KerbLane):
             serving = (self.clearing.get(req.tls) or {}).get("req") is req
             if not serving and (req.bus not in self.ctl.live or self.bus_at(req) is None):
                 self.ctl.finish(req, "PASSED")  # it left before its turn came
+            elif req.bus in self.ctl.live and self.bus_at(req) is not None:
+                self.keep_to_kerb(req)
