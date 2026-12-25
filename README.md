@@ -37,6 +37,29 @@ Each bus that comes near a signal raises one request. The decider reads the fact
 FALSE. TRUE only permits: fixed limits (minimum greens, a cap on extensions, no closing of an occupied lane) always
 hold, and a failed or late answer changes nothing.
 
+## What the decider reads
+
+When a run starts, `network.py` indexes the network: every signal, the lanes it serves, their length, speed and green time,
+and the road back to the signal before it. The index is saved in the run's folder as `network.json`.
+
+For each bus, live traffic is set against that index and told in words, never numbers, so that no model has to judge what
+a number means. `words.py` holds the bands, which you can tune:
+
+> Its own road (from signal 210 to this one) has a queue over about half of it, and is at saturation: its queue needs a
+> whole green.
+
+Saturation compares the queue standing now with what one green lets through, at one vehicle every 2 s in each lane. The
+numbers behind each sentence are kept in `decisions.jsonl`.
+
+## Add a control
+
+- **Your own instructions for the AI:** choose the control to start from, press **+ New AI control…**, and give it a name and
+  instructions in plain words. It becomes a button beside the others, saved as `controls/my_<name>.py`. Delete that file and
+  restart the panel to remove it.
+- **A new way to act on the traffic:** add a file to `controls/` with a class based on `Control`, as `controls/tsp.py` does. It
+  says when a bus asks, what the decider is told and what TRUE does. The panel, the command line and campaigns then offer it.
+  A file that can't be read is left out, and the panel says why.
+
 SUMO runs in real time, because the model thinks in real time. **Full speed** is for tests and batches; an answer's
 latency is still counted.
 

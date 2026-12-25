@@ -34,31 +34,31 @@ import sumo_home  # noqa: F401  (before sumolib and traci: it finds them)
 import sumolib
 import traci
 
+import controls
 import decide
 import run
 import workbook
+from network import MIN_APPROACH_M
 
 # after traffic_simulator's palette (src/ui/control_panel.py), its accents darkened until white text reads on them
 BG, CARD, ROW, BORDER, OFF = "#1A1E29", "#222834", "#272E3D", "#333D50", "#475569"
 ACCENT, GREEN, STOP, TEXT, DIM = "#1F6FD6", "#1B7F43", "#C62828", "#FFFFFF", "#A9B6C9"
 YES, NO, WAIT, CYAN = "#2ECC71", "#FF8A8A", "#F59E0B", "#00C8DC"  # an answer's colour, as text and in sumo-gui
 BODY, BOLD, SECTION, TITLE = ("Segoe UI", 9), ("Segoe UI", 9, "bold"), ("Segoe UI", 10, "bold"), ("Segoe UI", 13, "bold")
-OPTION_NAMES = {"tsp": "TSP", "dbl": "DBL", "dbl-clear": "DBL-CLEAR"}
-OPTION_HELP = {"tsp": "Longer or earlier green for the bus", "dbl": "Kerb lane reserved for the bus; signals untouched",
-               "dbl-clear": "Kerb lane gets its own green; the rest waits"}
+BY = {"manual": "Decided by you", "rule": "Decided by the rule"}
 WHO = {"manual": "You", "ai": "AI", "rule": "Rule", "always": "Always yes", "never": "Never (baseline)"}
-TRIED_MODEL = "System 2: gemma4:e4b"  # picked at the start when installed: the best of the local ones tried on Bologna
+KIND_NAMES = {"system2": "Chat model", "system1": "Yes/no model"}  # how the list of models names the two systems
+TRIED_MODEL = "Chat model: gemma4:e4b"  # picked at the start when installed: the best of the local ones tried on Bologna
+PAUSED = "Paused. Press Resume to go on."
+NO_MODEL = "Choose a model in the list first. Ollama's are listed only while Ollama is running."
 CHOOSE_GGUF = "Choose .gguf file…"  # the last entry of the list of models
 BUS_COLOUR = {"asked": WAIT, "TRUE": YES, "FALSE": "#EF4444"}
 NODE_COLOUR = {"asked": WAIT, "granted": YES, "active": CYAN}
 NODE_TOLD = {"asked": "asking", "granted": "granted", "active": "acting"}
-DID = {"EXTEND": "green extended", "EARLY": "green brought forward", "RESERVE": "lane reserved",
-       "RELEASE": "lane reopened", "CLEAR_START": "other greens ended", "LANE_GREEN": "bus lane given green"}
-ENDED = {"CROSSED": "the bus passed the signal", "TIMEOUT": "the time limit was reached", "FALSE": "refused",
+ENDED = {  # and a control's own, in its told
+         "CROSSED": "the bus passed the signal", "TIMEOUT": "the time limit was reached", "FALSE": "refused",
          "LATE": "the answer came after the bus had left", "GONE_BEFORE_ASKED": "the bus left before it was asked about",
-         "PASSED": "the bus left the approach", "REFUSED:obstructed": "not reserved, traffic was standing in the lane",
-         "REVOKED:obstructed": "reservation ended, traffic stood in the lane", "CLEARED": "the clearance finished",
-         "PASSED_BEFORE_GREEN": "the bus passed before its lane's green", "SIMULATION_ENDED": "the run ended",
+         "PASSED": "the bus left the approach", "SIMULATION_ENDED": "the run ended",
          "VANISHED": "the bus left the network"}
 FRAME_MS = 100
 LAYER = 100  # of the shapes in sumo-gui: over the roads, under the vehicles (SUMO's GUIGlObjectTypes.h)
@@ -70,7 +70,7 @@ class Manual:
     asks_a_model, kind, model = False, "manual", None
 
     def __init__(self):
-        self.everywhere, self.nodes = False, {}  # node -> on or off, where it differs from everywhere
+        self.everywhere, self.nodes = True, {}  # node -> on or off, where it differs from everywhere
 
     def on(self, junction):
         return self.nodes.get(junction, self.everywhere)
@@ -112,14 +112,23 @@ def short(model):
     return Path(model).name if model and model.lower().endswith(".gguf") else model
 
 
+def name_of(decider):
+    return short(decider.model) or WHO.get(decider.kind, decider.kind)
+
+
+def count(nodes):
+    return f"{nodes} node{'' if nodes == 1 else 's'}"
+
+
 def row_of(r):
     result = r.result or {}
     asks = getattr(r.decider, "asks_a_model", False)
-    did = ", ".join(dict.fromkeys(DID.get(a["action"], a["action"]) for a in r.actions))
+    told = {**ENDED, **controls.ALL[r.option].told}
+    did = ", ".join(dict.fromkeys(told.get(a["action"], a["action"]) for a in r.actions))
     return Row(f"{r.t0:.0f}", r.bus, r.tls, "asked" if not result else "TRUE" if result["answer"] else "FALSE",
                result.get("status") == "HELD_FALSE", "" if not asks else f"{result['latency_s']:.2f} s" if result else "…",
-               short(r.decider.model) if asks else WHO.get(getattr(r.decider, "kind", ""), ""), did,
-               ENDED.get(r.end["how"], r.end["how"]) if r.end else "", result.get("error") or result.get("reason") or "",
+               f"Decided by {short(r.decider.model)}" if asks else BY.get(r.decider.kind, name_of(r.decider)), did,
+               told.get(r.end["how"], r.end["how"]) if r.end else "", result.get("error") or result.get("reason") or "",
                tuple(r.sentences.values()))
 
 
@@ -149,7 +158,7 @@ class Run(threading.Thread):
         self.args, self.extra, self.decider = args, extra, decider
         self.commands, self.deciders, self.retired = queue.Queue(), [decider], []
         self.paused = self.stopped = False
-        self.snap = self.done = self.error = None
+        self.snap = self.done = self.error = self.ends = None  # ends: the simulated time it will end at, negative if open
         self.places, self.painted = {}, None  # node -> where; (kind, name) -> its colour in sumo-gui now
 
     def run(self):
@@ -164,6 +173,8 @@ class Run(threading.Thread):
     def watch(self, ctl):
         if ctl is None:  # the model is loaded, SUMO not yet started
             return not self.stopped
+        if self.ends is None:
+            self.ends = traci.simulation.getEndTime()
         while True:
             while not self.commands.empty():
                 self.commands.get()(ctl)
@@ -239,12 +250,13 @@ class Run(threading.Thread):
             answer = rows[r.key].answer
             if r.end is None:
                 buses[r.bus] = answer
-                nodes[r.tls] = "active" if r.actions else "granted" if answer == "TRUE" else "asked"
+                if answer != "FALSE":  # refused: nothing goes on at the node any more
+                    nodes[r.tls] = "active" if r.actions else "granted" if answer == "TRUE" else "asked"
             elif answer == "FALSE" and ctl.now - r.end["time_s"] < 4:  # a refused bus stays red this long
                 buses[r.bus] = answer
         return SimpleNamespace(
-            t=ctl.now, bus_ids=[v for v in ctl.live if ctl.is_bus.get(v)], held=set(ctl.held), nodes=nodes, buses=buses,
-            rows=rows, clearing={f"{c['req'].place}_0" for c in ctl.clearing.values()}, teleports=ctl.teleports,
+            t=ctl.now, bus_ids=[v for v in ctl.live if ctl.is_bus.get(v)], held={lane for lane, how in ctl.control.lanes().items() if how == "reserved"}, nodes=nodes, buses=buses,
+            rows=rows, clearing={lane for lane, how in ctl.control.lanes().items() if how == "cleared"}, teleports=ctl.teleports,
             asked=len(asked), true=sum(r.result["answer"] for r in asked))
 
 
@@ -254,6 +266,7 @@ class Window:
         self.cfg = self.last = self.told_row = None
         self.active = self.pending = None  # (who, model) deciding in this run, and the one being loaded to take over
         self.quitting = self.stalled = False
+        self.choosing = False  # during a run, the AI was clicked: its model is still to be chosen
         self.gui = True  # open sumo-gui (the tests don't)
         self.manual, self.found, self.rows, self.loading = Manual(), queue.Queue(), {}, 0
         self.px = lambda size, k=root.winfo_fpixels("1i") / 96: round(size * k)  # sizes follow the display's scaling
@@ -263,7 +276,7 @@ class Window:
         self.height = min(self.px(860), root.winfo_screenheight() - self.px(90))
         root.geometry(f"{self.width}x{self.height}+0+0")
         root.minsize(self.width, min(self.px(620), self.height))
-        self.option, self.who = tk.StringVar(value="tsp"), tk.StringVar(value="manual")
+        self.option, self.who = tk.StringVar(value=next(iter(controls.ALL))), tk.StringVar(value="manual")
         self.model, self.seed, self.end = tk.StringVar(), tk.StringVar(value="42"), tk.StringVar()
         self.fast = tk.BooleanVar()
         self.names, self.ggufs, self.chosen = [], {}, ""  # the models listed; a .gguf's entry -> its path; the last choice
@@ -276,7 +289,9 @@ class Window:
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self.scan_models()
         self.search_ggufs()
-        self.say("Open a SUMO scenario to start.")
+        broken = "; ".join(f"{name}.py: {why}" for name, why in controls.ERRORS.items())
+        self.say(f"Left out, because it can't be read: {broken}" if broken else "Open a SUMO scenario to start.",
+                 NO if broken else TEXT)
         self.refresh()
         self.tick()
         if cfg:
@@ -294,8 +309,12 @@ class Window:
             style.configure(name, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
         style.map("Treeview", background=[("selected", ACCENT)], foreground=[("selected", TEXT)])
         style.map("TCombobox", fieldbackground=[("readonly", ROW)], foreground=[("readonly", TEXT)])
-        style.configure("Vertical.TScrollbar", background=OFF, troughcolor=CARD, bordercolor=CARD, arrowcolor=TEXT)
-        style.map("Vertical.TScrollbar", background=[("disabled", CARD)], arrowcolor=[("disabled", CARD)])
+        # a plain thumb, which disappears when there is nothing to scroll
+        style.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+            ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+        style.configure("Vertical.TScrollbar", background=OFF, troughcolor=CARD, bordercolor=CARD, lightcolor=OFF,
+                        darkcolor=OFF, gripcount=0, arrowsize=self.px(10))
+        style.map("Vertical.TScrollbar", **{part: [("disabled", CARD)] for part in ("background", "lightcolor", "darkcolor")})
 
     def card(self, parent, title, **pack):
         card = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -334,29 +353,63 @@ class Window:
         entry.pack(side="left", fill="x", expand=True, ipady=2, pady=1)
         return entry
 
+    def scrolled(self, root, width):
+        """A column that scrolls when the window is too low for it; the bar lies in the cards' margin."""
+        canvas = tk.Canvas(root, bg=BG, width=width, highlightthickness=0)
+        canvas.pack(side="left", fill="y")
+        column = tk.Frame(canvas, bg=BG)
+        canvas.create_window(0, 0, window=column, anchor="nw", width=width)
+        bar = ttk.Scrollbar(canvas, command=canvas.yview)
+        canvas.config(yscrollcommand=bar.set)
+
+        def fit(_):
+            canvas.config(scrollregion=(0, 0, width, max(column.winfo_reqheight(), canvas.winfo_height())))
+            if column.winfo_reqheight() > canvas.winfo_height():
+                bar.place(relx=1, anchor="ne", relheight=1, width=self.px(8))
+            else:
+                bar.place_forget()
+        canvas.bind("<Configure>", fit)
+        column.bind("<Configure>", fit)
+        self.column = canvas
+        return column
+
+    def turn(self, event):
+        self.column.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"  # over the list of models too: a stray turn of the wheel must not change the model
+
+    def reveal(self, event):
+        """Scroll to the control the Tab key went to."""
+        canvas, top = self.column, event.widget.winfo_rooty() - self.column.winfo_rooty()
+        if top < 0 or top + event.widget.winfo_height() > canvas.winfo_height():
+            canvas.yview_moveto((canvas.canvasy(top) - self.px(40)) / float(canvas["scrollregion"].split()[3]))
+
+    def bind_column(self, widget):
+        widget.bind("<MouseWheel>", self.turn)
+        widget.bind("<FocusIn>", self.reveal)
+        for child in widget.winfo_children():
+            self.bind_column(child)
+
     def build_controls(self, root):
-        panel = tk.Frame(root, bg=BG, width=self.px(310))
-        panel.pack(side="left", fill="y")
-        panel.pack_propagate(False)
+        panel = self.scrolled(root, self.px(310))
         body = self.card(panel, "Scenario")
         self.cfg_label = self.label(body, "None open")
         self.open_button = self.button(self.row(body), "Open .sumocfg…", self.browse, ACCENT)
         body = self.card(panel, "Priority")
-        row = self.row(body)
-        self.option_buttons = {o: self.button(row, name, lambda o=o: self.pick_option(o)) for o, name in OPTION_NAMES.items()}
+        self.option_rows = self.row(body)
         self.option_help = self.label(body)
+        self.new_button = self.button(self.row(body), "+ New AI control…", self.new_control)
+        self.list_controls()
         body = self.card(panel, "Who decides")
         self.who_buttons = {}
         for line in (("manual", "ai", "rule"), ("always", "never")):
             row = self.row(body)
             for who in line:
-                self.who_buttons[who] = self.button(row, WHO[who], lambda w=who: self.pick_who(w))
+                self.who_buttons[who] = self.button(row, WHO[who], lambda w=who: self.click_who(w))
         self.for_ai = tk.Frame(body, bg=CARD)  # shown for the AI only
         self.models = ttk.Combobox(self.for_ai, textvariable=self.model, state="readonly", font=BODY,
                                    postcommand=self.scan_models)
         self.models.pack(fill="x", pady=self.px(3))
         self.models.bind("<<ComboboxSelected>>", lambda _: self.pick_model())
-        self.models.bind("<MouseWheel>", lambda _: "break")  # a stray turn of the wheel must not change the model
         self.for_you = tk.Frame(body, bg=CARD)  # shown for you only
         self.switch_told = self.label(self.for_you)
         self.switch = self.button(self.for_you, "", self.toggle_all)
@@ -370,11 +423,63 @@ class Window:
         row = self.row(body)
         self.go_button = self.button(row, "", self.go)
         self.stop_button = self.button(row, "■ Stop", self.stop, STOP)
+        self.why = self.label(body)  # why Start can't be pressed
         self.results = self.card(panel, "Results")  # shown after a run
         self.result = self.label(self.results)
         row = self.row(self.results)
         self.export_button = self.button(row, "Export Excel…", self.export, ACCENT)
         self.show_button = self.button(row, "Open Excel", lambda: os.startfile(self.saved))
+        self.bind_column(panel)
+
+    def list_controls(self):
+        """A button for every control there is, three in a row."""
+        for row in self.option_rows.winfo_children():
+            row.destroy()
+        self.option_buttons = {}
+        for number, (option, control) in enumerate(controls.ALL.items()):
+            if number % 3 == 0:
+                row = self.row(self.option_rows)
+            self.option_buttons[option] = self.button(row, control.name, lambda o=option: self.pick_option(o))
+
+    def new_control(self):
+        """Ask for a control's name and what its AI should heed; it then stands among the others."""
+        like = controls.ALL[self.option.get()]
+        box = tk.Toplevel(self.root, bg=BG)
+        box.title("New AI control")
+        box.transient(self.root)
+        box.geometry(f"+{self.root.winfo_rootx() + self.px(40)}+{self.root.winfo_rooty() + self.px(120)}")
+        body = self.card(box, f"Works like {like.name}", pady=self.px(8))
+        name = tk.StringVar()
+        self.label(body, f"{like.help}. To start from another control, cancel and choose that one first.")
+        self.label(body, "Name")
+        entry = tk.Entry(body, textvariable=name, bg=ROW, fg=TEXT, insertbackground=TEXT, relief="flat", font=BODY)
+        entry.pack(fill="x", ipady=2)
+        self.label(body, "What should the AI heed first? It knows only what the decisions list shows for a bus: how full it is, when it arrives, "
+                         "queues, saturation, people waiting, the road ahead.")
+        words = tk.Text(body, bg=ROW, fg=TEXT, insertbackground=TEXT, relief="flat", font=BODY, width=48, height=6, wrap="word")
+        words.pack(fill="both", expand=True)
+        words.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus(), "break")[1])
+        self.label(body, f"For chat models. The rule and yes/no models go on deciding as for {like.name}.")
+        wrong = self.label(body)
+        wrong.config(fg=NO)
+
+        def add():
+            try:
+                option = controls.create(name.get(), like.id, words.get("1.0", "end"))
+            except (ValueError, OSError) as exc:
+                return wrong.config(text=str(exc))
+            box.destroy()
+            self.list_controls()
+            self.bind_column(self.option_rows)
+            self.pick_option(option)
+            self.say(f"{controls.ALL[option].name} is added, and chosen.", YES)
+        row = self.row(body)
+        self.button(row, "Add", add, ACCENT)
+        self.button(row, "Cancel", box.destroy)
+        box.bind("<Escape>", lambda _: box.destroy())
+        entry.focus_set()
+        box.grab_set()
+        return SimpleNamespace(box=box, name=name, words=words, wrong=wrong, add=add)  # for the tests
 
     def table(self, parent, height, columns):
         frame = tk.Frame(parent, bg=CARD)
@@ -401,7 +506,7 @@ class Window:
         self.clock = tk.Label(side, text="0 s", bg=BG, fg=TEXT, font=TITLE)
         self.clock.pack(anchor="w", padx=self.px(12), pady=(0, self.px(6)))
         body = self.card(side, "Nodes")
-        self.node_table = self.table(body, 7, (("node", "Node", 150), ("switch", "Priority", 90), ("state", "State", 90)))
+        self.node_table = self.table(body, 3, (("node", "Node", 150), ("switch", "Priority", 90), ("state", "State", 90)))
         for state, colour in NODE_COLOUR.items():
             self.node_table.tag_configure(state, foreground=colour)
         self.node_table.bind("<ButtonRelease-1>", self.click_node)
@@ -444,7 +549,7 @@ class Window:
 
     def refresh(self):
         """Every control's look, whether it can be pressed and whether it is there at all, from the state."""
-        going, who, name = self.running, self.who.get(), OPTION_NAMES[self.option.get()]
+        going, who, name = self.running, self.who.get(), controls.ALL[self.option.get()].name
         for option, button in self.option_buttons.items():
             chosen = option == self.option.get()
             button.config(bg=ACCENT if chosen else OFF, disabledforeground=TEXT if chosen else DIM,
@@ -452,18 +557,18 @@ class Window:
         for key, button in self.who_buttons.items():
             loading = self.pending and self.pending[0] == key
             button.config(bg=ACCENT if key == who else OFF, text=WHO[key] + (" (loading…)" if loading else ""))
-        self.option_help.config(text=OPTION_HELP[self.option.get()])
-        self.show(self.for_ai, who == "ai" or bool(self.pending and self.pending[0] == "ai"), fill="x")
+        self.option_help.config(text=controls.ALL[self.option.get()].help)
+        self.show(self.for_ai, who == "ai" or self.choosing or bool(self.pending and self.pending[0] == "ai"), fill="x")
         self.show(self.for_you, who == "manual", fill="x")
         self.rule_told.config(text="TRUE when every deciding fact holds; no model." if who == "rule" else "")
         self.show(self.rule_told, who == "rule", fill="x")
         nodes = self.nodes or ()
         on = sum(map(self.manual.on, nodes))
-        self.switch_told.config(text=f"{name} is on at {on} of {len(nodes)} nodes." if nodes else "")
+        self.switch_told.config(text=f"{name} is on at {on} of {count(len(nodes))}." if nodes else "")
         everywhere = bool(nodes) and on == len(nodes)
         self.switch.config(text=f"Turn {name} {'off' if everywhere else 'on'} everywhere", bg=OFF if everywhere else GREEN,
                            state="normal" if nodes else "disabled")
-        for box in (*self.inputs, self.open_button):
+        for box in (*self.inputs, self.open_button, self.new_button):
             box.config(state="disabled" if going else "normal")
         self.open_button.config(bg=OFF if going or self.nodes else ACCENT)
         started = going and self.last is not None
@@ -471,6 +576,8 @@ class Window:
             text="▶ Start" if not going else "Loading…" if not started else "▶ Resume" if self.job.paused else "⏸ Pause",
             state="normal" if self.nodes and (started or not going) else "disabled",
             bg=GREEN if self.nodes and (not going or self.job.paused) else OFF)
+        self.why.config(text="Open a scenario first." if self.nodes is None else "This network has no signals.")
+        self.show(self.why, not self.nodes and not going, fill="x")
         self.show(self.stop_button, going, side="left", fill="x", expand=True, padx=1, pady=1)
         self.stop_button.config(state="disabled" if going and self.job.stopped else "normal",
                                 text="Stopping…" if going and self.job.stopped else "■ Stop")
@@ -479,7 +586,7 @@ class Window:
             button.config(state="normal" if self.saved else "disabled")
         self.columns(self.node_table, ("node", "switch", "state") if who == "manual" else ("node", "state"), "node", 150, 240)
         self.node_told.config(text=" ".join(filter(None, (
-            f"Click on/off to switch {name} there." if who == "manual" else "",
+            f"Click ☑ or ☐ to switch {name} there." if who == "manual" else "",
             "Click a node to see it in sumo-gui." if going else ""))))
         self.list_nodes()
 
@@ -487,7 +594,7 @@ class Window:
         """The switch and the state of each node."""
         states = self.last.nodes if self.last and self.running else {}
         for node in self.nodes or ():
-            values = node, "on" if self.manual.on(node) else "off", NODE_TOLD.get(states.get(node), "")
+            values = node, "☑ on" if self.manual.on(node) else "☐ off", NODE_TOLD.get(states.get(node), "")
             if self.node_table.item(node, "values") != values:
                 self.node_table.item(node, values=values, tags=(states.get(node, ""),))
 
@@ -505,14 +612,16 @@ class Window:
     def scan_models(self):
         """On its own thread: Ollama may take seconds to answer. Again whenever the list is opened."""
         def scan():
-            names = [f"System {n[-1]}: {m}" for n in ("system2", "system1") for m in decide.available_models(n)]
-            self.found.put(lambda: listed(names))
+            found = [(n, m, f"{kind}: {m}") for n, kind in KIND_NAMES.items() for m in decide.available_models(n)]
+            # only a model on this computer is chosen unasked: never a cloud one, nor a server that may not be there
+            local = [name for n, m, name in found if decide.provider_of(n, m) == "ollama" and not m.endswith("cloud")]
+            self.found.put(lambda: listed([name for *_, name in found], local))
 
-        def listed(names):
+        def listed(names, local):
             self.names = names
             self.models.config(values=[*names, *self.ggufs, CHOOSE_GGUF])
-            if names and not self.model.get():
-                self.model.set(TRIED_MODEL if TRIED_MODEL in names else names[0])
+            if local and not self.model.get():
+                self.model.set(TRIED_MODEL if TRIED_MODEL in local else local[0])
                 self.chosen = self.model.get()
         threading.Thread(target=scan, daemon=True).start()
 
@@ -531,7 +640,7 @@ class Window:
     def add_gguf(self, path):
         """List a .gguf by its file name, with its folder if another has the same name. Returns its entry."""
         path = str(Path(path))
-        entry = f"System 2: {Path(path).name}"
+        entry = f"{KIND_NAMES['system2']}: {Path(path).name}"
         if self.ggufs.get(entry, path) != path:
             entry += f" ({Path(path).parent.name})"
         self.ggufs[entry] = path
@@ -574,8 +683,9 @@ class Window:
     def loaded(self, path, nodes):
         self.cfg, self.nodes, self.manual = path, nodes, Manual()
         self.clear()
-        self.cfg_label.config(text=f"{path.parent.name}/{path.name}: {len(nodes)} signalised nodes")
+        self.cfg_label.config(text=f"{path.parent.name}/{path.name}: {count(len(nodes))} with signals")
         self.node_table.delete(*self.node_table.get_children())
+        self.node_table.config(height=max(3, min(7, len(nodes))))
         for node in nodes:
             self.node_table.insert("", "end", iid=node)
         self.say("Choose the priority and who decides, then Start." if nodes else
@@ -591,13 +701,15 @@ class Window:
             return self.manual
         if who != "ai":
             return decide.Decider(who)
-        system, _, model = self.model.get().partition(": ")
-        return decide.Decider("system1" if system == "System 1" else "system2", self.ggufs.get(self.model.get(), model))
+        kind, _, model = self.model.get().partition(": ")
+        return decide.Decider("system1" if kind == KIND_NAMES["system1"] else "system2", self.ggufs.get(self.model.get(), model))
 
     def go(self):
         """The one button of a run: start, pause, resume."""
         if self.running:
             self.job.paused = not self.job.paused
+            if self.job.paused or self.message["text"] == PAUSED:
+                self.say(PAUSED if self.job.paused else "")
             return self.refresh()
         seed, end = self.seed.get().strip(), self.end.get().strip()
         if not seed.isdigit() or end and not end.isdigit():
@@ -606,7 +718,7 @@ class Window:
         try:
             decider = self.decider(who)
         except ValueError:
-            return self.say("Choose a model first. None is listed if Ollama isn't running.", NO)
+            return self.say(NO_MODEL, NO)
         self.loading += 1
         self.clear()
         self.active, self.pending = (who, decider.model), None
@@ -623,6 +735,19 @@ class Window:
         self.refresh()
 
     # --- during it --------------------------------------------------------------------------------------------------------
+    def click_who(self, who):
+        """During a run the AI's button shows the models first: the one chosen there is loaded and takes over."""
+        if self.running and who == "ai" and "ai" not in (self.active[0], self.pending and self.pending[0]):
+            self.choosing = True
+            self.say(f"Choose the AI's model in the list; it takes over once it is loaded. Until then: {self.deciding()}.")
+            self.refresh()
+            self.models.focus_set()
+        else:
+            self.pick_who(who)
+
+    def deciding(self):
+        return short(self.active[1]) or WHO[self.active[0]]
+
     def pick_who(self, who):
         """Before a run: who will decide. During it: a hand-over, which the buttons show once it has happened."""
         if not self.running:
@@ -631,7 +756,8 @@ class Window:
         try:
             decider = self.decider(who)
         except ValueError:
-            return self.say("Choose a model first. None is listed if Ollama isn't running.", NO)
+            return self.say(NO_MODEL, NO)
+        self.choosing = False
         wanted = who, decider.model
         if wanted == self.pending:
             return
@@ -643,7 +769,7 @@ class Window:
         if not decider.asks_a_model:
             return self.hand_over(decider, wanted, None)
         job, option = self.job, self.option.get()
-        self.say(f"Loading {short(decider.model)}. Until it is ready: {short(self.active[1]) or WHO[self.active[0]]}.")
+        self.say(f"Loading {short(decider.model)}. Until it is ready: {self.deciding()}.")
 
         def warm():
             record = decider.warm_up(option)
@@ -657,7 +783,7 @@ class Window:
         self.pending = None
         if record and record["error"]:
             decider.close()
-            self.say(f"{short(decider.model)} doesn't answer, so {short(self.active[1]) or WHO[self.active[0]]} goes on: {record['error']}", NO)
+            self.say(f"{short(decider.model)} doesn't answer, so {self.deciding()} goes on: {record['error']}", NO)
         else:
             self.active = wanted
             self.who.set(wanted[0])
@@ -700,7 +826,7 @@ class Window:
 
     # --- after it -------------------------------------------------------------------------------------------------------
     def finished(self):
-        job, self.job, self.pending = self.job, None, None
+        job, self.job, self.pending, self.choosing = self.job, None, None, False
         if job.error:
             self.say("Stopped before SUMO started." if job.stopped else f"The run failed: {job.error}", TEXT if job.stopped else NO)
             self.result.config(text="" if job.done is None and job.snap is None else "No workbook: the run failed.")
@@ -714,13 +840,24 @@ class Window:
             warnings.append(f"{summary['decisions']['held_false']} AI answers failed and counted as FALSE.")
         if self.last and self.last.teleports:
             warnings.append(f"SUMO teleported {self.last.teleports} stuck vehicles.")
-        self.result.config(text=f"Saved: {self.saved.name}" if self.saved else f"No workbook; the files are in {out}")
+        if summary.get("decisions", summary).get("requests") == 0:
+            warnings.append("No bus raised a request, so nothing was decided."
+                            + (" Try a later end time." if "--end" in job.extra else ""))
+        names = [name_of(d) for d in job.deciders]
+        loss = [(summary.get(group, {}).get("mean_time_loss_s_per_person"), whom)
+                for group, whom in (("bus", "bus passengers"), ("all", "everyone"))]
+        self.result.config(text="\n".join((
+            f"{controls.ALL[job.args.option].name}, {' then '.join(names)}, seed {job.args.seed}",
+            "Time lost per person:\n" + (", ".join(f"{whom} {s:.1f} s" for s, whom in loss if s is not None) or "no trips"),
+            f"Saved: {self.saved.name}" if self.saved else f"No workbook; the files are in {out}")))
         self.say("\n".join(["Finished.", *warnings]), WAIT if warnings else YES)
         for key, row in self.rows.items():
             if not row.ended:
                 self.rows[key] = row._replace(ended="the run ended")
         self.tell()
         self.refresh()
+        self.root.update_idletasks()
+        self.column.yview_moveto(1)  # to the results, where the window is too low for all
 
     def export(self):
         copy = workbook.offer_export(self.saved, self.root)
@@ -756,7 +893,7 @@ class Window:
             self.rows[key] = row
         with_ai = any(row.latency for row in self.rows.values())
         self.columns(table, ("t", "bus", "node", "answer") + (("latency",) if with_ai else ()), "answer", 92, 148)
-        self.decisions.heading.config(text=f"Decisions: {snap.true} TRUE of {snap.asked}")
+        self.decisions.heading.config(text=f"{controls.ALL[self.job.args.option].name} decisions: {snap.true} TRUE of {snap.asked}")
         newest = next(iter(table.get_children()), None)
         if newest and follow and table.selection() != (newest,):
             table.selection_set(newest)
@@ -775,13 +912,13 @@ class Window:
         if row is None:
             self.told.insert("end", "Each bus that comes near a signal raises one request. It is listed here with the "
                                     "answer, what came of it and what the decider was told. DBL leaves out approaches "
-                                    f"shorter than {run.MIN_APPROACH_M:g} m.", "dim")
+                                    f"shorter than {MIN_APPROACH_M:g} m.", "dim")
         else:
             came = row.did or ("" if row.answer != "TRUE" else "nothing yet" if not row.ended else
                                "permitted, but nothing was needed or possible")
             self.told.insert("end", f"{row.bus} at {row.node}: {row.answer}\n", "head")
             self.told.insert("end", "; ".join(filter(None, (
-                f"By {row.by}" + (f" in {row.latency}" if row.latency else ""), came, row.ended if row.ended != "refused" else "")))
+                row.by + (f" in {row.latency}" if row.latency else ""), came, row.ended if row.ended != "refused" else "")))
                 + ".\n", "dim")
             self.told.insert("end", (f"{'Error' if row.failed else 'Reason'}: {row.reason}\n" if row.reason else "") + "\n")
             self.told.insert("end", "\n".join(f"• {s}" for s in row.sentences))
@@ -800,14 +937,15 @@ class Window:
             self.last, self.stepped = snap, time.perf_counter()
             if first or self.stalled:
                 self.stalled = False
-                if not self.job.stopped and not self.pending:
+                if not (self.job.stopped or self.pending or self.choosing or self.job.paused):
                     self.say()
                 self.refresh()
             self.list_decisions(snap)
             self.list_nodes()
             t = int(snap.t)
             stuck = f"   ⚠ {snap.teleports} teleported" if snap.teleports else ""
-            self.clock.config(text=f"{t} s  ({t // 3600:02d}:{t // 60 % 60:02d}:{t % 60:02d}){stuck}",
+            of = f" of {self.job.ends:.0f}" if self.job.ends and self.job.ends > 0 else ""
+            self.clock.config(text=f"{t}{of} s  ({t // 3600:02d}:{t // 60 % 60:02d}:{t % 60:02d}){stuck}",
                               fg=WAIT if stuck else TEXT)
         elif self.job.paused and not self.job.stopped:
             self.stepped = time.perf_counter()

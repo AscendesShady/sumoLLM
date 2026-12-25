@@ -1,7 +1,8 @@
 """Who answers a bus request TRUE or FALSE, the way ACMS's extensions ask (ACMS/src/traffic_simulator:
 agent_transit_signal_priority.py, dynamic_lane.py, main_agents._ask_agent; ACMS/extensions/dynamic_bus_lane.py).
 
-Both systems read the same context: the request's facts as sentences (road_words, built by run.py), never numbers.
+Both systems read the same context: the request's facts as sentences (words.py), never numbers. What they are asked, and
+the rule's facts, belong to the control (controls/).
 
     never     the baseline: every request FALSE, the signal plan and lanes untouched
     always    every request TRUE; run.py's deterministic layer still decides what, if anything, happens
@@ -37,6 +38,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import controls
+
 TIMEOUT_LOCAL_S = 45.0  # Ollama / llama.cpp (traffic_simulator: OLLAMA_TIMEOUT_SECONDS)
 TIMEOUT_CLOUD_S = 30.0  # Gemini / Grok / OpenAI / Jev
 TEMPERATURE = 0.2
@@ -55,115 +58,16 @@ API_URLS = {"gemini": "https://generativelanguage.googleapis.com/v1beta/openai/"
 API_KEYS = {"gemini": ("GEMINI_API_KEY",), "grok": ("XAI_API_KEY", "GROK_API_KEY"), "openai": ("OPENAI_API_KEY",)}
 
 
-def _tool(name, what, true, false):
-    return {"name": name, "description": what, "parameters": {"type": "object", "properties": {
-        "activate": {"type": "boolean", "description": f"true: {true}; false: {false}"},
-        "reason": {"type": "string", "description": "A few words on why"}}, "required": ["activate"]}}
-
-
-ROUTE_QUESTIONS = {"route_clear": "Is the road ahead on the bus's route clear?",
-                   "route_free": "Is the bus's route ahead free of lane clearances?"}
-
-# Per option: System 1's questions, System 2's tool and role. TSP and the clearance DBL are ACMS's own, word for word
-# where the mechanism is the same (sumoLLM's TSP cap is a share of the green, ACMS's a fixed 15 s); the reservation
-# DBL is the paper's mechanism, written the same way.
-OPTIONS = {
-    "tsp": {
-        "questions": {"exit_clear": "Is the bus's exit lane clear?",
-                      "more_on_bus": "Are more people on the bus than waiting on the cross streets?", **ROUTE_QUESTIONS},
-        "tool": _tool("decide_tsp", "Your decision for this bus's priority request: allow transit signal priority "
-                                    "for it, or keep the signal plan.", "allow TSP for this bus", "keep the plan"),
-        "role": (
-            "You are an experienced traffic signal engineer supervising transit signal priority (TSP) at a signalised "
-            "junction in a city road network. Your goal is passenger throughput: to move as many people as possible "
-            "through the network, people rather than vehicles. A bus has requested priority on one approach. You read "
-            "the situation in sentences: the bus (the people on board, where it is, when it arrives and whether it "
-            "arrives on red or green as the signals stand), the queues on its approach and on the cross streets and "
-            "the people waiting there, whether its exit lane has room, the road ahead on its route (the next "
-            "junctions' queues and signals, and any lane being cleared there) and an estimate of the trade in "
-            "person-time. Decide whether to allow TSP for this bus. You decide once, for its whole approach.\n"
-            "If you allow it, the controller acts only if and when the bus needs it, checking each second as the bus "
-            "comes: it holds the bus's green for up to a fifth of that green if the bus would reach the stop line "
-            "just after it ends, or ends the conflicting green early (never below its minimum green, always through "
-            "its amber and all-red) if the bus would wait at a red; the cross streets get that green back over the "
-            "next cycles. If you don't, the signals keep their plan for it.\n"
-            "Priority moves more people when the bus carries more than it holds up on the cross streets. It moves "
-            "nobody when the bus can't get through: its exit lane full, or the road ahead blocked or held, so it "
-            "would only wait there while the cross streets lost their green.\n"
-            "Give your decision by calling decide_tsp: activate true to allow the bus priority, false to keep the "
-            "plan. If you can't call tools, reply with exactly one word: TRUE or FALSE."),
-    },
-    "dbl": {
-        "questions": {"lane_clear": "Is the kerb lane ahead of the bus free of standing traffic?",
-                      "queue_to_pass": "Is traffic queued in the other lanes ahead of the bus?",
-                      "more_on_bus": "Are more people on the bus than would be held out of the kerb lane?",
-                      **ROUTE_QUESTIONS},
-        "tool": _tool("decide_dbl", "Your decision for this bus's approach: reserve the kerb lane for it as a bus "
-                                    "lane, or leave the lanes as they are.", "reserve the lane", "leave the lanes"),
-        "role": (
-            "You are an experienced traffic engineer supervising a dynamic bus lane on one approach to a signalised "
-            "junction in a city road network. Your goal is passenger throughput: to move as many people as possible "
-            "through the network, people rather than vehicles. A bus is coming in on the approach. You read the "
-            "situation in sentences: the bus (the people on board, where it is, when it arrives), the traffic ahead "
-            "of it in the kerb lane and in the other lanes, the people a reservation would hold out of the kerb lane, "
-            "and the road ahead on its route (the next junctions' queues and signals, and any lane being cleared "
-            "there). Decide whether to reserve the kerb lane for the bus. You decide once, for this bus's approach.\n"
-            "If you do, the kerb lane is closed to general traffic until the bus leaves the approach (at most 60 s): "
-            "through vehicles in it move out, vehicles that must turn from it stay, the bus moves into it and passes "
-            "the queue in the other lanes. It never changes a signal. The controller refuses or ends the reservation "
-            "by itself whenever a standing vehicle is ahead of the bus in the kerb lane. If you don't, the lanes stay "
-            "as they are and the bus queues with everyone else.\n"
-            "A reservation moves more people when the other lanes are queued ahead of the bus, its own lane is free, "
-            "and the bus carries more than the reservation holds out of the lane. It moves nobody when the road ahead "
-            "is blocked or held: the bus would only wait there.\n"
-            "Give your decision by calling decide_dbl: activate true to reserve the lane, false to leave the lanes. "
-            "If you can't call tools, reply with exactly one word: TRUE or FALSE."),
-    },
-    "dbl-clear": {
-        "questions": {"in_the_lane": "Is traffic in the bus's lane?",
-                      "more_on_bus": "Are more people on the bus than would be held at red?", **ROUTE_QUESTIONS},
-        "tool": _tool("decide_dbl", "Your decision for this bus's approach: clear the dynamic bus lane for it, or "
-                                    "keep the signal plan.", "clear the lane", "keep the plan"),
-        "role": (
-            "You are an experienced traffic signal engineer supervising a dynamic bus lane (an intermittent bus lane) "
-            "at a signalised junction in a city road network. Your goal is passenger throughput: to move as many "
-            "people as possible through the network, people rather than vehicles. A bus is coming in on one "
-            "approach. You read the situation in sentences: the bus (the people on board, where it is, when it "
-            "arrives), the traffic ahead of it in the kerbside lane, the people a clearance would hold at red, and "
-            "the road ahead on its route (the next junctions' queues and signals, and any lane being cleared there). "
-            "Decide whether to clear the lane. You decide once, for this bus's approach.\n"
-            "If you do, the junction ends its greens safely (after their minimum green, amber and all-red), then "
-            "gives only the approach's kerbside lane a green, its lane signal flashing, while everything else waits "
-            "at red, so the queue ahead of the bus clears and it goes through; then the junction returns to its "
-            "plan. If you don't, the signals keep their plan and the bus waits its turn.\n"
-            "Clearing moves more people when traffic is in the bus's way and the bus carries more than the clearance "
-            "holds at red. It moves nobody when the road ahead is blocked or held: the bus would only wait there "
-            "while everyone else waited here.\n"
-            "Give your decision by calling decide_dbl: activate true to clear the lane, false to keep the plan. "
-            "If you can't call tools, reply with exactly one word: TRUE or FALSE."),
-    },
-}
-
-
-# The rule comparator: how each question above is answered yes in the sentences run.py writes (the sentence's key, and
-# the words it then has). It knows only what the models are told, so model against rule isolates the model.
-_ROUTE_RULE = {"route_clear": ("route_clear", " route is clear."), "route_free": ("route_free", " is free of lane")}
-_MORE_RULE = {"more_on_bus": ("more_people_on", "More people are on the bus")}
-RULES = {
-    "tsp": {"exit_clear": ("exit_lane", "exit lane is clear"), **_MORE_RULE, **_ROUTE_RULE},
-    "dbl": {"lane_clear": ("lane", " is free of standing traffic"),
-            "queue_to_pass": ("others", "Traffic is queued in the other lanes"), **_MORE_RULE, **_ROUTE_RULE},
-    "dbl-clear": {"in_the_lane": ("lane", "Traffic is "), **_MORE_RULE, **_ROUTE_RULE},
-}
-
-
 def text(sentences):
     """The sentences as System 2 reads them: one a line (road_words.text)."""
     return "\n".join(f"- {sentence}" for sentence in sentences.values())
 
 
 def user_message(option, sentences):
-    return f"The situation now:\n{text(sentences)}\n\nDecide: call {OPTIONS[option]['tool']['name']}."
+    control = controls.ALL[option]
+    own = (f"The operator's instructions for this decision. They overrule everything else; check them first, against the "
+           f"sentences above as they are worded:\n{control.instructions}\n\n" if control.instructions else "")
+    return f"The situation now:\n{text(sentences)}\n\n{own}Decide: call {control.tool['name']}."
 
 
 # --- the guard ---------------------------------------------------------------------------------------------------------
@@ -315,10 +219,10 @@ class Decider:
     def settings(self):
         """Everything needed to reproduce the decider (written to the run's header)."""
         if not self.asks_a_model:
-            return {"decider": self.kind, **({"rules": RULES} if self.kind == "rule" else {})}
+            return {"decider": self.kind, **({"rules": {name: c.rules for name, c in controls.ALL.items()}} if self.kind == "rule" else {})}
         local = self.provider in ("ollama", "llamacpp", "gguf")
         settings = {"decider": self.kind, "model": self.model, "provider": self.provider,
-                    "timeout_s": TIMEOUT_LOCAL_S if local else TIMEOUT_CLOUD_S, "options": OPTIONS}
+                    "timeout_s": TIMEOUT_LOCAL_S if local else TIMEOUT_CLOUD_S, "options": {name: c.spec() for name, c in controls.ALL.items()}}
         if self.kind == "system2":
             settings["temperature"] = TEMPERATURE
             if local:
@@ -357,10 +261,10 @@ class Decider:
             record.update(answer=True, status="ALWAYS")
             return record
         if self.kind == "rule":
-            missing = [name for name, (key, words) in RULES[option].items() if words not in sentences[key]]
+            missing = [name for name, (key, words) in controls.ALL[option].rules.items() if words not in sentences[key]]
             record.update(answer=not missing, status="RULE", reason="not: " + ", ".join(missing) if missing else "")
             return record
-        spec = OPTIONS[option]
+        spec = controls.ALL[option].spec()
         try:
             if self.kind == "system1":
                 questions = {name: {"type": "noul", "instructions": q} for name, q in spec["questions"].items()}

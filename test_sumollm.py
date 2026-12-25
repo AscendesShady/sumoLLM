@@ -3,19 +3,25 @@
     python -m pytest test_sumollm.py -q          (from this folder, with the venv; pip install pytest)
 """
 
+import gc
 import json
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sumo_home  # noqa: F401  (before sumolib)
 import sumolib
 
 import campaign
+import controls
 import decide
+import network
 import run
+import words
 import workbook
 from xlsx import read_xlsx
 
@@ -114,6 +120,9 @@ def test_never_reproduces_plain_sumo_exactly(cfg, tmp_path, plain, option):
     requests = [l for l in lines if l["type"] == "request"]
     assert requests and not any(r["actions"] for r in requests)
     assert all(r["sentences"].get("bus") and r["sentences"].get("more_people_on") for r in requests)
+    told = [sentence for r in requests for sentence in r["sentences"].values()]
+    assert not [sentence for sentence in told if re.search(r"\d", sentence)], "a number reached the decider"
+    assert any("saturation" in sentence for sentence in told)
     book = read_xlsx(out / f"{out.name}.xlsx")  # every run saves its workbook
     assert list(book) == ["Summary", "Decisions", "Actions", "Trips", "Settings"]
     assert len(book["Decisions"]) == len(requests) + 1 and len(book["Trips"]) == len(plain) + 1
@@ -125,6 +134,68 @@ def test_a_model_that_always_fails_is_the_baseline(cfg, tmp_path, plain, system,
     assert trips(out / "tripinfo.xml") == plain
     requests = [l for l in lines if l["type"] == "request" and l["status"]]
     assert requests and all(r["status"] == "HELD_FALSE" and r["answer"] is False for r in requests)
+
+
+def test_words_say_what_the_numbers_mean():
+    assert [words.queue(s) for s in (0, 0.05, 0.25, 0.5, 0.7, 0.9)] == [
+        "no queue", "a short queue at the stop line only", "a queue over about a quarter of it",
+        "a queue over about half of it", "a queue over more than half of it", "a queue reaching back to its far end"]
+    said = words.road("Its own road", {"queue_share": 0.5, "saturation": 1.0}, "A")
+    assert "from signal A to this one" in said and "about half" in said and "at saturation" in said
+    for people, others in ((45, 0), (45, 44), (45, 45), (45, 46), (45, 200), (0, 0), (0, 9)):
+        said = words.more_on_bus(people, others, "waiting")
+        assert said.startswith("More" if people > others else "No more")
+        assert ("more" in said.split(": ")[1]) <= (people > others), said
+    for gained, lost, moves in ((100, 0, "more"), (100, 10, "more"), (50, 50, "no more"), (10, 100, "fewer")):
+        assert f"moves {moves} people" in words.trade("a hold of its green", gained, lost)
+
+
+def test_the_network_is_indexed(tmp_path):
+    """Two signals 12 m apart: each road knows its length, its lanes' greens and the signal behind it."""
+    cfg = split_scenario(tmp_path / "split", 'type="traffic_light"')
+    out, _ = run_arm(cfg, tmp_path, "index", "tsp", "never")
+    index = json.loads((out / "network.json").read_text(encoding="utf-8"))
+    assert set(index) == {"C", "W2"}
+    stub, west = index["C"]["approaches"]["stub"], index["W2"]["approaches"]["mid"]
+    assert stub["from_signal"] == "W2" and west["from_signal"] is None and west["road"] == ["mid", "W2C"]
+    assert stub["road_length_m"] < 13 and west["road_length_m"] > 300
+    assert len(west["lanes"]) == 3
+    for lane in stub["lanes"].values():
+        assert 0 < lane["green_s"] < index["C"]["cycle_s"]
+
+
+@pytest.fixture
+def own_controls(tmp_path, monkeypatch):
+    """New controls go to a folder of the test's, and are forgotten afterwards."""
+    folder = tmp_path / "own"
+    folder.mkdir()
+    before = dict(controls.ALL)
+    monkeypatch.setattr(controls, "MINE", folder)
+    controls.__path__.append(str(folder))
+    yield folder
+    controls.__path__.remove(str(folder))
+    controls.ALL.clear()
+    controls.ALL.update(before)
+    controls.ERRORS.clear()
+    for name in [name for name in sys.modules if name.startswith("controls.my_") or name == "controls.broken"]:
+        del sys.modules[name]
+
+
+def test_a_control_file_is_a_feature(cfg, tmp_path, own_controls):
+    said = 'Favour "late" buses.\nNever one that is \\ empty.'
+    assert controls.create("Late buses", "dbl", said) == "late-buses"
+    assert list(controls.ALL) == ["tsp", "dbl", "dbl-clear", "late-buses"]
+    mine = controls.ALL["late-buses"]
+    assert mine.role == controls.ALL["dbl"].role and mine.instructions == said
+    assert said in decide.user_message("late-buses", {"bus": "."}) and "operator" not in decide.user_message("dbl", {"bus": "."})
+    for name, text in (("Late buses", "x"), ("TSP", "x"), ("...", "x"), ("Other", " ")):
+        with pytest.raises(ValueError):
+            controls.create(name, "tsp", text)
+    (own_controls / "broken.py").write_text("import nothing_like_it", encoding="utf-8")
+    assert "late-buses" in controls.load() and "broken" in controls.ERRORS, "a broken file took the others down"
+    results = [run_arm(cfg, tmp_path, name, name, "always")[0] for name in ("dbl", "late-buses")]
+    first, second = (trips(out / "tripinfo.xml") for out in results)
+    assert first == second, "the same mechanism acted differently under another name"
 
 
 def program_phases(cfg):
@@ -150,7 +221,7 @@ def test_always_tsp_stays_inside_the_program(cfg, tmp_path):
     assert len(starts) > 10
     for (p0, t0), (p1, t1) in zip(starts[1:], starts[2:]):  # the first phase may have begun before t=0
         assert p1 == (p0 + 1) % len(phases), f"phase {p0} -> {p1} at {t1}"
-        if not run.is_green(phases[p0].state):
+        if not network.is_green(phases[p0].state):
             assert abs((t1 - t0) - phases[p0].duration) < 1e-6, f"clearance phase {p0} lasted {t1 - t0}"
     summary = json.loads((out / "summary.json").read_text())
     assert summary["teleports"] == 0
@@ -255,11 +326,11 @@ NO = {"exit_lane": "The bus's exit lane is full: the road it leaves by has no ro
 def test_rule_needs_every_fact(option):
     rule = decide.Decider("rule")
     facts = {**YES, "lane": LANE[option]}
-    assert set(decide.RULES[option]) == set(decide.OPTIONS[option]["questions"])
+    assert set(controls.ALL[option].rules) == set(controls.ALL[option].questions)
     assert rule.decide(option, facts)["answer"] is True
     no_lane = {"dbl": "The kerb lane ahead of the bus is not free of standing traffic: 1 vehicles stand in it.",
                "dbl-clear": "The bus's lane ahead of it is empty."}
-    for key, _ in decide.RULES[option].values():
+    for key, _ in controls.ALL[option].rules.values():
         assert rule.decide(option, {**facts, key: no_lane[option] if key == "lane" else NO[key]})["answer"] is False
 
 
@@ -323,6 +394,7 @@ def panel(cfg, tmp_path, monkeypatch):
     """The panel with the demo open, without sumo-gui; panel.until(condition) keeps it alive meanwhile."""
     tk = pytest.importorskip("tkinter")
     import gui
+    gc.collect()  # the last panel, on this thread: Tk breaks when another thread clears it away
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -350,6 +422,8 @@ def panel(cfg, tmp_path, monkeypatch):
 def test_panel_by_hand_then_handed_over(panel):
     assert panel.nodes == ["C"] and not panel.for_ai.winfo_manager() and not panel.stop_button.winfo_manager()
     panel.pick_option("dbl-clear")
+    assert panel.manual.on("C"), "Start on the defaults would be the baseline"
+    panel.toggle_all()
     panel.switch_node("C")
     panel.go()
     panel.job.show_node("C")  # a click while SUMO is still loading
@@ -358,6 +432,8 @@ def test_panel_by_hand_then_handed_over(panel):
     panel.until(lambda: panel.last.t > 250)
     panel.pick_who("never")
     panel.until(lambda: panel.saved)
+    assert "of 500 s" in panel.clock["text"]
+    assert "DBL-CLEAR, You then Rule then Never (baseline), seed 42\nTime lost per person:\nbus passengers " in panel.result["text"]
     folder = panel.saved.parent
     lines = [json.loads(line) for line in (folder / "decisions.jsonl").read_text(encoding="utf-8").splitlines()]
     assert lines[0]["switches_at_start"] == {"everywhere": False, "nodes": {"C": True}}
@@ -373,7 +449,7 @@ def test_panel_by_hand_then_handed_over(panel):
 
 def test_panel_never_passes_a_dead_model_off_as_a_baseline(panel, tmp_path, monkeypatch):
     monkeypatch.setattr(decide, "LLAMACPP_URL", "http://127.0.0.1:9/v1")  # nothing listens there
-    panel.model.set("System 2: llamacpp")
+    panel.model.set("Chat model: llamacpp")
     panel.pick_who("ai")
     panel.go()
     panel.until(lambda: panel.job is None)
@@ -382,7 +458,10 @@ def test_panel_never_passes_a_dead_model_off_as_a_baseline(panel, tmp_path, monk
     panel.go()
     panel.until(lambda: panel.last)
     panel.go()  # pause, so that the run outlasts the failing hand-over
-    panel.pick_who("ai")
+    assert panel.message["text"].startswith("Paused")
+    panel.who_buttons["ai"].invoke()  # shows the models, and loads none before one is chosen
+    assert panel.for_ai.winfo_manager() and panel.pending is None
+    panel.pick_model()
     assert panel.who.get() == "always", "the panel showed the AI before it decided"
     panel.until(lambda: panel.pending is None)
     assert "doesn't answer" in panel.message["text"] and panel.who.get() == "always"
@@ -393,7 +472,7 @@ def test_panel_never_passes_a_dead_model_off_as_a_baseline(panel, tmp_path, monk
 
 def test_panel_takes_a_gguf_file(panel, tmp_path, monkeypatch):
     import gui
-    entry, path = "System 2: some.gguf", str(tmp_path / "some.gguf")
+    entry, path = "Chat model: some.gguf", str(tmp_path / "some.gguf")
     panel.until(lambda: panel.models["values"])
     assert panel.models["values"][-1] == gui.CHOOSE_GGUF
     for answer, chosen in (("", ""), (path, entry), ("", entry)):  # cancelled, chosen, cancelled later
@@ -406,6 +485,59 @@ def test_panel_takes_a_gguf_file(panel, tmp_path, monkeypatch):
     panel.go()  # the file doesn't exist: llama.cpp is missing or refuses it, and either is told
     panel.until(lambda: panel.job is None)
     assert "some.gguf doesn't answer" in panel.message["text"]
+
+
+def test_panel_chooses_only_a_local_model_unasked(panel, monkeypatch):
+    for names, chosen in ((["gemini-3.5-flash-lite", "x:120b-cloud", "llamacpp"], ""),
+                          (["b:1b", "gemini-3.5-flash-lite", "llamacpp"], "Chat model: b:1b")):
+        monkeypatch.setattr(decide, "available_models", lambda system: names if system == "system2" else [])
+        panel.scan_models()
+        panel.until(lambda: len(panel.models["values"]) == len(names) + 1 and names[0] in panel.models["values"][0])
+        assert panel.model.get() == chosen
+
+
+def test_panel_tells_of_an_empty_run_and_fits_a_low_window(panel):
+    panel.end.set("0")
+    panel.root.geometry("%dx%d" % panel.root.minsize())
+    panel.go()
+    panel.until(lambda: panel.job is None)
+    assert "No bus raised a request" in panel.message["text"]
+    panel.root.update()
+    button, window = panel.show_button, panel.root
+    assert button.winfo_rooty() + button.winfo_height() <= window.winfo_rooty() + window.winfo_height()
+
+
+def test_panel_adds_a_control(panel, own_controls):
+    panel.pick_option("dbl")
+    form = panel.new_control()
+    form.add()
+    assert "name" in form.wrong["text"] and form.box.winfo_exists()
+    form.name.set("Late buses")
+    form.words.insert("end", "Favour late buses.")
+    form.add()
+    assert panel.option.get() == "late-buses" and not form.box.winfo_exists()
+    assert "Works like DBL" in panel.option_help["text"]
+    panel.go()
+    panel.until(lambda: panel.saved)
+    assert panel.result["text"].startswith("Late buses, You, seed 42") and "lane reserved" in {
+        part for row in panel.rows.values() for part in row.did.split(", ")}
+
+
+def test_a_refused_node_is_not_asking():
+    import gui
+    def request(key, tls, result):
+        return SimpleNamespace(key=key, option="tsp", tls=tls, bus=key, t0=1, result=result, end=None, actions=[], sentences={},
+                               decider=gui.Manual())
+    ctl = SimpleNamespace(records=[], active=[], asking=request("c", "C", None), now=1, live=(), is_bus={},
+                          control=SimpleNamespace(lanes=dict), teleports=0,
+                          answered=[request("a", "A", {"answer": False}), request("b", "B", {"answer": True})])
+    assert gui.Run(None, None, None).look(ctl).nodes == {"B": "granted", "C": "asked"}
+
+
+@pytest.mark.parametrize("module", ["decide", "controls", "network", "run", "campaign"])
+def test_each_module_starts_on_its_own(module):
+    """The panel's search for .gguf files runs decide.py by itself."""
+    subprocess.run([sys.executable, "-c", f"import {module}"], cwd=Path(run.__file__).parent, check=True)
 
 
 def test_search_finds_only_chat_models(tmp_path, monkeypatch):

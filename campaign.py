@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from statistics import fmean, stdev
 
+import controls
 import decide
 import stats
 from run import HERE, OPTIONS
@@ -183,7 +184,7 @@ def main(argv=None):
              ["p (Holm)", "adjusted over all the comparisons of the same metric"],
              ["What a seed changes", "SUMO's random numbers (driver behaviour); the demand is the scenario's own"],
              *([f"Rule, {option}", "TRUE when all hold: " + "; ".join(
-                 q for q in decide.OPTIONS[option]["questions"].values())] for option in args.options)]
+                 q for q in controls.ALL[option].questions.values())] for option in args.options)]
     book = write_xlsx(out / f"{out.name}.xlsx", [("Arms", table), ("Comparisons", comparisons),
                                                  ("Model vs rule", same), ("Runs", runs), ("Notes", notes)])
     for row in table + comparisons[:1] + [r for r in comparisons[1:] if r[0] == next(iter(METRICS))] + same:
