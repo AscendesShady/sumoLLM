@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -576,6 +577,7 @@ def test_panel_never_passes_a_dead_model_off_as_a_baseline(panel, tmp_path, monk
 
 def test_panel_takes_a_gguf_file(panel, tmp_path, monkeypatch):
     import gui
+    monkeypatch.setattr(decide, "free_ollama", lambda: None)  # leave the real Ollama alone
     entry, path = "Chat model: some.gguf", str(tmp_path / "some.gguf")
     panel.until(lambda: panel.models["values"])
     assert panel.models["values"][-1] == gui.CHOOSE_GGUF
@@ -674,3 +676,39 @@ def test_search_finds_only_chat_models(tmp_path, monkeypatch):
                           ("a/not.gguf", chat[4:]), ("node_modules/chat.gguf", chat)):
         (tmp_path / name).write_bytes(content)
     assert list(decide.find_ggufs([tmp_path])) == [str(tmp_path / "a" / "b" / "chat.GGUF")]
+
+
+@pytest.mark.parametrize("lets_go", [True, False])
+def test_a_gguf_waits_for_ollama_to_leave_the_card(lets_go, monkeypatch, capsys):
+    import http.server
+    held, asked = [{"name": "a:4b", "size_vram": 9}, {"name": "b:cloud", "size_vram": 0}], []
+
+    class Ollama(http.server.BaseHTTPRequestHandler):
+        def reply(self, body):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_GET(self):
+            self.reply({"models": held})
+
+        def do_POST(self):
+            asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if lets_go:
+                held.pop(0)
+            self.reply({})
+
+        def log_message(self, *_):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ollama)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OLLAMA_HOST", f"127.0.0.1:{server.server_port}")
+    try:
+        decide.free_ollama(wait_s=1)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert asked == [{"model": "a:4b", "keep_alive": 0}]  # once, and not the one that isn't on the card
+    assert ("still holds a:4b" in capsys.readouterr().out) is not lets_go
+    decide.free_ollama(wait_s=1)  # no Ollama running: nothing to do, nothing said
+    assert not capsys.readouterr().out

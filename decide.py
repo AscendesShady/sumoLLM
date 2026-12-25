@@ -132,6 +132,31 @@ def ollama_models(capability=None):
     return [name for name, found in caps.items() if "decision" not in found]
 
 
+def free_ollama(wait_s=15):
+    """Unload what Ollama holds on this computer's graphics card, as it does itself to make room for another of its models.
+    It keeps a model for minutes after the last answer, and a .gguf loaded beside it spills over: 11 s an answer, not 0.8."""
+    if urlsplit(ollama_url("")).hostname not in ("127.0.0.1", "localhost", "::1"):
+        return
+    asked, until = set(), time.monotonic() + wait_s
+    try:
+        while True:
+            with urllib.request.urlopen(ollama_url("/api/ps"), timeout=5) as reply:
+                held = [m["name"] for m in json.loads(reply.read()).get("models") or [] if m.get("size_vram")]
+            if not held:
+                return
+            for name in set(held) - asked:
+                asked.add(name)
+                _post(ollama_url("/api/generate"), {"model": name, "keep_alive": 0}, wait_s)
+            if time.monotonic() > until:
+                break
+            time.sleep(0.3)
+    except Exception as exc:
+        if not asked:
+            return  # no Ollama here
+        held = [f"{', '.join(asked)} ({exc})"]
+    print(f"Ollama still holds {', '.join(held)} on the graphics card: the .gguf may answer slowly")
+
+
 def provider_of(system, model):
     model = str(model or "")
     if system == "system1":
@@ -384,6 +409,7 @@ class Decider:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
+        free_ollama()
         try:
             self._server = subprocess.Popen(
                 ["llama-server", "-m", self.model, "--port", str(port), "-c", str(NUM_CTX), "-ngl", "99", "--jinja"],
